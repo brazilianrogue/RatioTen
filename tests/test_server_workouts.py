@@ -331,6 +331,107 @@ def test_workouts_today_refreshes_after_new_log(env):
 
 
 # ---------------------------------------------------------------------------
+# Repeat guard: replay of the Oct 12 incident
+# ---------------------------------------------------------------------------
+
+def chat_streamed(client, state, text, reply):
+    state["reply"] = reply
+    r = client.post("/api/chat", data={"text": text, "user_id": "ed"})
+    events = [json.loads(l[6:]) for l in r.text.splitlines() if l.startswith("data: ")]
+    return next(e for e in events if e.get("done")), "".join(e.get("token", "") for e in events)
+
+
+def log_msg(entries):
+    return {"workout_action": "log", "entries": entries}
+
+
+DIPS = {"exercise": "Assisted Dip", "raw": "assisted dip",
+        "sets": [{"weight": -35, "reps": 12}, {"weight": -30, "reps": 12}, {"weight": -25, "reps": 10}, {"weight": -20, "reps": 8}]}
+PRESS = {"exercise": "Overhead Shoulder Press", "raw": "overhead shoulder press",
+         "sets": [{"weight": 60, "reps": 10}, {"weight": 90, "reps": 10}, {"weight": 110, "reps": 8}]}
+RAISE = {"exercise": "Lateral Raise", "raw": "lat raise selector machine",
+         "sets": [{"weight": 80, "reps": 10}, {"weight": 100, "reps": 12, "count": 2}]}
+
+
+def seed_session(env):
+    sh, state, client = env
+    chat(client, state, "35 x 12, 30 x 12, 25 x 10, 20 x 8", "ok" + directive(log_msg([DIPS])))
+    chat(client, state, "60 x 10, 90 x 10, 110 x 8", "ok" + directive(log_msg([PRESS])))
+    chat(client, state, "80 x 10, 100 x 12, 100 x 12", "ok" + directive(log_msg([RAISE])))
+    return sh, state, client
+
+
+def test_track_separately_resend_is_dropped_but_remap_still_applies(env):
+    sh, state, client = seed_session(env)
+    before = len(sh.tabs[WS_WORKOUT_LOGS].rows)
+    # The coach "separates" the exercise but ALSO re-sends every saved set (the incident)
+    resend = log_msg([DIPS, PRESS, {**RAISE, "exercise": "Lat Raise Machine", "remap": True}])
+    done, streamed = chat_streamed(client, state, "Lets make sure to track that one separately",
+                                   "Separated." + directive(resend))
+    assert len(sh.tabs[WS_WORKOUT_LOGS].rows) == before                    # nothing duplicated
+    assert done["workout"]["skipped"] == ["Assisted Dip", "Overhead Shoulder Press", "Lat Raise Machine"]
+    assert "Already logged" in streamed
+    assert "Already logged" in sh.tabs["Chat_History"].rows[-1][2]          # coach sees it next turn too
+    assert {r[0]: r[1] for r in sh.tabs[WS_EXERCISE_ALIASES].rows[1:]}["lat raise selector machine"] == "Lat Raise Machine"
+    names = {e["name"] for e in client.get("/api/workouts/summary").json()["exercises"]}
+    assert "Lat Raise Machine" in names and "Lateral Raise" not in names     # the separation itself worked
+
+
+def test_end_workout_log_block_is_ignored(env):
+    sh, state, client = seed_session(env)
+    before = [list(r) for r in sh.tabs[WS_WORKOUT_LOGS].rows]
+    done, streamed = chat_streamed(client, state, "End workout",
+                                   "Push day in the books." + directive(log_msg([DIPS, PRESS, RAISE])))
+    assert sh.tabs[WS_WORKOUT_LOGS].rows == before
+    assert done["workout"] is None
+    assert "WORKOUT MODE" not in state["prompt"]                            # and it's no longer a workout turn
+
+
+def test_second_resend_after_end_workout_still_dropped(env):
+    # Both incident messages in sequence: the sheet ends with exactly the original sets.
+    sh, state, client = seed_session(env)
+    before = len(sh.tabs[WS_WORKOUT_LOGS].rows)
+    chat(client, state, "Lets make sure to track that one separately", "ok" + directive(log_msg([DIPS, PRESS, RAISE])))
+    chat(client, state, "End workout", "ok" + directive(log_msg([DIPS, PRESS, RAISE])))
+    assert len(sh.tabs[WS_WORKOUT_LOGS].rows) == before
+
+
+def test_deliberate_repeat_with_numbers_still_logs(env):
+    sh, state, client = seed_session(env)
+    before = len(sh.tabs[WS_WORKOUT_LOGS].rows)
+    done, streamed = chat_streamed(client, state, "dips again 35 x 12, 30 x 12", "Logged." + directive(log_msg([
+        {"exercise": "Assisted Dip", "raw": "assisted dip",
+         "sets": [{"weight": -35, "reps": 12}, {"weight": -30, "reps": 12}]}])))
+    assert len(sh.tabs[WS_WORKOUT_LOGS].rows) == before + 2
+    assert done["workout"]["skipped"] == [] and "Already logged" not in streamed
+
+
+def test_new_set_logs_while_old_ones_in_same_block_are_dropped(env):
+    sh, state, client = seed_session(env)
+    before = len(sh.tabs[WS_WORKOUT_LOGS].rows)
+    dips_plus = {**DIPS, "sets": DIPS["sets"] + [{"weight": -15, "reps": 8}]}
+    done, streamed = chat_streamed(client, state, "assisted dip 15 x 8", "Logged." + directive(log_msg([dips_plus])))
+    rows = sh.tabs[WS_WORKOUT_LOGS].rows
+    assert len(rows) == before + 1 and rows[-1][5] == -15 and rows[-1][6] == 8
+    assert "Already logged" in streamed
+
+
+def test_same_again_without_numbers_gets_a_notice_not_a_silent_log(env):
+    sh, state, client = seed_session(env)
+    before = len(sh.tabs[WS_WORKOUT_LOGS].rows)
+    done, streamed = chat_streamed(client, state, "same again on the press", "Logged." + directive(log_msg([PRESS])))
+    assert len(sh.tabs[WS_WORKOUT_LOGS].rows) == before
+    assert "send the numbers" in streamed
+
+
+def test_session_summary_unchanged_by_dropped_resend(env):
+    sh, state, client = seed_session(env)
+    chat(client, state, "End workout", "ok" + directive(log_msg([DIPS, PRESS, RAISE])))
+    s = client.get("/api/workouts/today").json()["session"]
+    assert s["n_exercises"] == 3 and s["n_sets"] == 4 + 3 + 3                  # dips 4, press 3, raise 1+2
+
+
+# ---------------------------------------------------------------------------
 # Train tab endpoints + in-app alias editing
 # ---------------------------------------------------------------------------
 

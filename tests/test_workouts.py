@@ -442,6 +442,100 @@ def test_rename_keys_cover_aliases_rows_and_new_name():
 
 
 # ---------------------------------------------------------------------------
+# Repeat guard (Oct 12 incident: coach re-sent a whole saved session twice)
+# ---------------------------------------------------------------------------
+
+def oct12_session():
+    """The 12 real rows from the incident (14 sets, 4 exercises)."""
+    day = "2026-10-12"
+    return w.parse_rows(sheet([
+        (f"{day} 11:43:15", "S-1", "E-1", "Assisted Dip", "assisted dip", -35, 12, "", 1),
+        (f"{day} 11:43:15", "S-1", "E-1", "Assisted Dip", "assisted dip", -30, 12, "", 1),
+        (f"{day} 11:43:15", "S-1", "E-1", "Assisted Dip", "assisted dip", -25, 10, "", 1),
+        (f"{day} 11:43:15", "S-1", "E-1", "Assisted Dip", "assisted dip", -20, 8, "", 1),
+        (f"{day} 11:53:43", "S-1", "E-2", "Overhead Shoulder Press", "overhead shoulder press", 60, 10, "", 1),
+        (f"{day} 11:53:43", "S-1", "E-2", "Overhead Shoulder Press", "overhead shoulder press", 90, 10, "", 1),
+        (f"{day} 11:53:43", "S-1", "E-2", "Overhead Shoulder Press", "overhead shoulder press", 110, 8, "", 1),
+        (f"{day} 12:04:38", "S-1", "E-3", "Plate Decline Press", "decline press", 120, 8, "", 2),
+        (f"{day} 12:04:38", "S-1", "E-3", "Plate Decline Press", "decline press", 110, 7, "", 1),
+        (f"{day} 12:13:23", "S-1", "E-4", "Lat Raise Machine", "lat raise selector machine", 60, 10, "", 1),
+        (f"{day} 12:13:23", "S-1", "E-4", "Lat Raise Machine", "lat raise selector machine", 80, 10, "", 1),
+        (f"{day} 12:13:23", "S-1", "E-4", "Lat Raise Machine", "lat raise selector machine", 100, 12, "", 2),
+    ]))
+
+
+def entry(exercise, raw, *sets):
+    return {"exercise": exercise, "raw": raw, "sets": w.expand_sets([dict(weight=a, reps=b, duration_sec=c) for a, b, c in sets])}
+
+
+def incident_resend():
+    return [
+        entry("Assisted Dip", "assisted dip", (-35, 12, None), (-30, 12, None), (-25, 10, None), (-20, 8, None)),
+        entry("Overhead Shoulder Press", "overhead shoulder press", (60, 10, None), (90, 10, None), (110, 8, None)),
+        entry("Plate Decline Press", "decline press", (120, 8, None), (120, 8, None), (110, 7, None)),
+        entry("Lat Raise Machine", "lat raise selector machine", (60, 10, None), (80, 10, None), (100, 12, None), (100, 12, None)),
+    ]
+
+
+@pytest.mark.parametrize("msg", ["Lets make sure to track that one separately", "End workout", "", "thanks!"])
+def test_resent_session_without_new_numbers_is_dropped(msg):
+    kept, skipped = w.split_repeats(incident_resend(), oct12_session(), {}, msg)
+    assert kept == []
+    assert skipped == ["Assisted Dip", "Overhead Shoulder Press", "Plate Decline Press", "Lat Raise Machine"]
+
+
+def test_only_the_new_set_survives_when_coach_resends_old_ones_too():
+    resend = [entry("Assisted Dip", "assisted dip", (-35, 12, None), (-30, 12, None), (-25, 10, None),
+                    (-20, 8, None), (-15, 8, None))]
+    kept, skipped = w.split_repeats(resend, oct12_session(), {}, "assisted dip 15 x 8")
+    assert [e["sets"] for e in kept] == [[(-15.0, 8, None)]]
+    assert skipped == ["Assisted Dip"]
+
+
+def test_deliberate_repeat_the_user_typed_is_kept():
+    resend = [entry("Plate Decline Press", "decline press", (120, 8, None), (120, 8, None), (110, 7, None))]
+    kept, skipped = w.split_repeats(resend, oct12_session(), {}, "decline press again 120 x 8, 120 x 8, 110 x 7")
+    assert kept == resend and skipped == []
+
+
+def test_new_exercise_and_new_weights_never_blocked():
+    new = [entry("Face Pull", "face pull", (40, 15, None)),
+           entry("Plate Decline Press", "decline press", (130, 5, None))]
+    kept, skipped = w.split_repeats(new, oct12_session(), {}, "")
+    assert kept == new and skipped == []
+
+
+def test_minutes_cover_seconds_for_timed_repeats():
+    rows = w.parse_rows(sheet([(today_at(17), "S-3", "E-1", "Plank", "plank", "", "", 120, 1)]))
+    again = [entry("Plank", "plank", (None, None, 120))]
+    assert w.split_repeats(again, rows, {}, "plank 2 min")[0] == again          # "2 min" states 120 s
+    assert w.split_repeats(again, rows, {}, "plank")[0] == []                    # nothing stated -> repeat
+
+
+def test_repeat_check_follows_aliases():
+    rows = w.parse_rows(sheet([(today_at(17), "S-3", "E-1", "Cable Pulldown", "cable pulldown", 80, 10, "", 1)]))
+    aliases = {"cable pulldown": "Lat Pulldown"}      # alias table maps the phrase to another exercise
+    again = [entry("Cable Pulldown", "cable pulldown", (80, 10, None))]
+    assert w.split_repeats(again, rows, aliases, "")[0] == []
+
+
+@pytest.mark.parametrize("text", ["End workout", "end the workout", "ending my workout", "stop training",
+                                  "Done with my workout", "workout's over", "leaving the gym"])
+def test_end_of_workout_phrases(text):
+    assert w.workout_over_signal(text)
+    assert w.is_workout_turn(text, set(), "workout", RECENT, NOW) is False
+
+
+def test_end_of_workout_does_not_swallow_real_logs():
+    assert not w.workout_over_signal("lat pulldowns 100 x 8 x 3")
+    assert not w.workout_over_signal("endurance run")
+
+
+def test_has_digits():
+    assert w.has_digits("100 x 8") and not w.has_digits("End workout")
+
+
+# ---------------------------------------------------------------------------
 # Intent detection
 # ---------------------------------------------------------------------------
 

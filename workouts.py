@@ -695,9 +695,19 @@ _COMMON_EXERCISE_RE = re.compile(
 _WORKOUT_OVER_RE = re.compile(
     r"\b(?:done|finished|wrapped(?:\s+up)?|over|through)\b[\w\s']{0,20}?\b(?:workout|gym|lifting|training|session)\b"
     r"|\b(?:workout|session|training|lifting)(?:'s|\s+is|\s+was)?\s+(?:done|over|finished|complete|wrapped)\b"
+    r"|\b(?:end|ending|ended|stop|stopping|finish|finishing)\b[\w\s']{0,12}?\b(?:workout|gym|lifting|training|session)\b"
     r"|\bleaving\s+the\s+gym\b|\bthat'?s\s+a\s+wrap\b",
     re.IGNORECASE,
 )
+
+
+def workout_over_signal(text: str) -> bool:
+    """The user says the workout is finished ("end workout", "done with my workout")."""
+    return bool(_WORKOUT_OVER_RE.search(str(text or "")))
+
+
+def has_digits(text: str) -> bool:
+    return bool(re.search(r"\d", str(text or "")))
 # Clear food intent: meal words, eating verbs, food units, macro questions.
 _FOOD_RE = re.compile(
     r"\b(?:food\s+time|time\s+to\s+eat|time\s+for\s+(?:food|a\s+meal|lunch|dinner|breakfast|a\s+snack)"
@@ -831,6 +841,49 @@ def remap_pairs(entries: list[dict], aliases: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _message_numbers(text: str) -> set[float]:
+    """Every number the user typed (plus ×60, so "2 min" also covers 120 s)."""
+    nums = set()
+    for m in re.findall(r"\d+(?:\.\d+)?", str(text or "")):
+        n = float(m)
+        nums.update({round(n, 2), round(n * 60, 2)})
+    return nums
+
+
+def _set_numbers(weight, reps, duration) -> list[float]:
+    vals = [abs(weight) if weight else None, reps, duration]
+    return [round(float(v), 2) for v in vals if v]
+
+
+def split_repeats(entries: list[dict], session_rows: list[dict], aliases: dict[str, str],
+                  text: str) -> tuple[list[dict], list[str]]:
+    """Drop sets the coach re-sent that are already saved in this session.
+
+    A set is a repeat when the same exercise already has a row with identical
+    weight/reps/duration in the current session AND the user's message doesn't
+    state those numbers.  A set the user actually typed ("120 x 8" again) is
+    never dropped, so deliberate repeats still log.
+
+    Returns (entries with only the fresh sets, names of exercises that lost sets).
+    """
+    typed = _message_numbers(text)
+    have: dict[str, set] = {}
+    for r in session_rows:
+        have.setdefault(resolve_exercise(r, aliases), set()).add((r["weight"], r["reps"], r["duration"]))
+
+    kept, skipped = [], []
+    for e in entries:
+        canon = resolve_canonical(e["raw"], e["exercise"], aliases)
+        existing = have.get(canon, set())
+        fresh = [s for s in e["sets"]
+                 if s not in existing or all(n in typed for n in _set_numbers(*s))]
+        if len(fresh) < len(e["sets"]) and canon not in skipped:
+            skipped.append(canon)
+        if fresh:
+            kept.append({**e, "sets": fresh})
+    return kept, skipped
+
+
 def build_rows(entries: list[dict], aliases: dict[str, str], ts: str,
                session: str, entry_id: str) -> tuple[list[list], list[dict]]:
     """Directive entries -> (sheet rows, per-entry summary).
@@ -945,6 +998,18 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
   exercises it does not apply — say so, and offer their PR / last session instead. For assisted exercises phrase
   it as assistance ("working assistance ≈ 48 lb").
 - PRs and "what did I do last time" come straight from the history above. If an exercise isn't listed, say there's no data.
+
+#### Never re-send saved sets (CRITICAL)
+- Every set listed under THIS SESSION in the WORKOUT HISTORY above is ALREADY SAVED. A JSON block may contain ONLY sets
+  the user stated in THEIR LATEST MESSAGE — never copy sets from THIS SESSION, from earlier messages, or from your own
+  earlier replies into a new block.
+- These messages contain no new sets, so emit NO "log" block for them: "end workout" / "done", "track that separately",
+  renaming or merging an exercise, thanks, questions, suggestions, chit-chat.
+  • "Track that separately" / "that's its own exercise" → workout_action "remap" with entries [{{"exercise": ..., "raw": ...}}]
+    and NO sets. Do not re-log anything.
+  • "End workout" → just reply with a short wrap-up; no JSON at all.
+- The server drops any repeated set the user's message doesn't state, so re-sending only causes a confusing
+  "Already logged" notice.
 
 #### Corrections
 - "That was actually 110" / "fix that" → workout_action "replace_last" with the FULL corrected entry (all sets).

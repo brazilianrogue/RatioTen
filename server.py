@@ -904,7 +904,7 @@ def _write_alias_remaps(sh: gspread.Spreadsheet, remaps: dict[str, str], today: 
     _invalidate(f"workout_values_{user_id}")
 
 
-def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER) -> Optional[dict]:
+def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_text: str = "") -> Optional[dict]:
     """Write a parsed workout directive to the sheet.
 
     Returns {"action", "entries": [{"exercise","raw","sets"}]} on success, else None.
@@ -951,8 +951,21 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER) -> Op
                         "entries": [{"exercise": workouts.resolve_exercise(target[0], aliases),
                                      "raw": target[0]["raw"], "sets": sum(r["sets"] for r in target)}]}
 
-        sheet_rows, summary = workouts.build_rows(directive["entries"], aliases, ts, session, entry_id)
+        # Guard: the coach sometimes re-sends sets that are already saved (a
+        # "log" block on "end workout" / "track separately" duplicated a whole
+        # session once).  Drop repeats the user's message doesn't actually state.
+        entries, skipped = directive["entries"], []
+        if action == "log":
+            session_rows = [r for r in rows if r["session"] == session]
+            entries, skipped = workouts.split_repeats(entries, session_rows, aliases, user_text)
+            if skipped:
+                log.warning("chat: dropped repeated workout sets already saved: %s", skipped)
+
+        sheet_rows, summary = workouts.build_rows(entries, aliases, ts, session, entry_id)
         if not sheet_rows:
+            if skipped or remapped:   # nothing new to write, but not a failure
+                _invalidate(f"workout_values_{user_id}")
+                return {"action": action, "entries": [], "remapped": remapped, "skipped": skipped}
             return None
         ws.append_rows(sheet_rows)
 
@@ -962,7 +975,7 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER) -> Op
             aws.append_rows(new_aliases)
             _invalidate(f"exercise_aliases_{user_id}")
         _invalidate(f"workout_values_{user_id}")
-        return {"action": action, "entries": summary, "remapped": remapped}
+        return {"action": action, "entries": summary, "remapped": remapped, "skipped": skipped}
     except Exception as e:
         log.error("_apply_workout_directive failed: %s", e)
         return None
@@ -1969,6 +1982,13 @@ async def chat(
             log.warning("chat: model emitted both food and workout directives — logging neither")
             meal_log, workout_directive = None, None
 
+        # "End workout" / "done with my workout" with no numbers can't be a set log.
+        if (workout_directive and "error" not in workout_directive
+                and workout_directive["action"] == "log"
+                and workouts.workout_over_signal(text) and not workouts.has_digits(text)):
+            log.warning("chat: ignored a workout log block on an end-of-workout message")
+            workout_directive = None
+
         # --- Workout log / correction / deletion / remap ---
         # Applied before the reply is stored so a save failure can be appended
         # to it: the user sees it, and the coach sees it in history next turn.
@@ -1976,9 +1996,15 @@ async def chat(
         if workout_directive and "error" in workout_directive:
             workout_error = workout_directive["error"]
         elif workout_directive:
-            workout_result = _apply_workout_directive(workout_directive, uid)
+            workout_result = _apply_workout_directive(workout_directive, uid, text)
             if workout_result is None:
                 workout_error = "it couldn't be written to the sheet"
+            elif workout_result.get("skipped"):
+                names = ", ".join(workout_result["skipped"])
+                notice = (f"\n\nℹ️ **Already logged** — skipped repeated sets for {names}. "
+                          "If you did them again, send the numbers.")
+                full_response += notice
+                yield f"data: {json.dumps({'token': notice})}\n\n"
         if workout_error:
             log.warning("chat: workout not saved: %s", workout_error)
             notice = f"\n\n⚠️ **Workout not saved** — {workout_error}. Please resend it."
