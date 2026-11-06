@@ -624,6 +624,137 @@ def rename_keys(rows: list[dict], aliases: dict[str, str], old: str, new: str) -
     return {k: new for k in keys if k}
 
 
+# ---------------------------------------------------------------------------
+# Calories burned (end-of-workout estimate)
+# ---------------------------------------------------------------------------
+# MET method (Compendium of Physical Activities).  Resistance-training METs
+# already include normal rest between sets.  We report ACTIVE kcal,
+# (MET - 1) x kg x hours, so the figure doesn't double-count the resting burn
+# that's already in a daily baseline.  This is an estimate, not a measurement.
+
+MET_HEAVY = 6.0        # lifting at >= ~80% of the lifter's own estimated 1RM
+MET_MODERATE = 5.0     # 60-80% of est. 1RM
+MET_LIGHT = 3.5        # < 60% of est. 1RM
+MET_BODYWEIGHT = 5.0   # push-ups, pull-ups, dips, ...
+MET_ASSISTED = 5.0     # assisted dips / pull-ups
+MET_TIMED = 3.5        # isometric holds (dead hang, plank)
+MET_IDLE = 2.0         # setup, machine changes, extra rest between exercises
+SEC_PER_REP = 3        # tempo: how long one rep takes
+DEFAULT_BODYWEIGHT_LB = 175
+LB_PER_KG = 2.20462
+BURN_MARKER = "Workout burn"     # also how the server spots an already-reported session
+BURN_RANGE = 0.20                # shown range: +/- 20%
+
+
+def latest_session_rows(rows: list[dict], now: datetime) -> list[dict]:
+    """Rows of the latest session whose last set is today (same pick as session_summary)."""
+    todays = [r for r in rows if r["ts"].date() == now.date()]
+    if not todays:
+        return []
+    sid = _sid(max(todays, key=lambda r: (r["ts"], r["row"])))
+    return sorted((r for r in rows if _sid(r) == sid), key=lambda r: (r["ts"], r["row"]))
+
+
+def _round5(x: float) -> int:
+    return int(round(x / 5.0) * 5)
+
+
+def _set_met(row: dict, best_e1rm: Optional[float]) -> float:
+    w, reps, dur = row["weight"], row["reps"], row["duration"]
+    if w and w < 0:
+        return MET_ASSISTED
+    if w and reps:
+        pct = w / best_e1rm if best_e1rm else 1.0      # weight relative to the lifter's own best
+        return MET_HEAVY if pct >= 0.80 else MET_MODERATE if pct >= 0.60 else MET_LIGHT
+    if w:
+        return MET_MODERATE                            # loaded hold / carry
+    if reps:
+        return MET_BODYWEIGHT
+    return MET_TIMED
+
+
+def _rest_seconds(met: float) -> int:
+    return 90 if met >= MET_HEAVY else 75 if met >= MET_MODERATE else 60
+
+
+def estimate_calories(session_rows: list[dict], all_rows: list[dict], aliases: dict[str, str],
+                      bodyweight_lb: Optional[float] = None) -> Optional[dict]:
+    """Active kcal for one session from exercise type, load, reps and duration.
+
+    Intensity per set comes from the lifter's own history: weight is compared to
+    the best estimated 1RM (Epley) ever logged for that exercise.  Each set is
+    allotted its working time (reps x 3 s, or the hold) plus a rest that grows
+    with intensity.  If the session's wall-clock span is longer than the summed
+    set time, the gap counts as light activity (MET 2).
+    """
+    if not session_rows:
+        return None
+    assumed = not bodyweight_lb
+    lb = float(bodyweight_lb or DEFAULT_BODYWEIGHT_LB)
+    kg = lb / LB_PER_KG
+
+    best: dict[str, float] = {}
+    for r in all_rows:
+        if r["weight"] and r["weight"] > 0 and r["reps"]:
+            n = resolve_exercise(r, aliases)
+            best[n] = max(best.get(n, 0.0), r["weight"] * (1 + r["reps"] / 30))
+
+    sess = sorted(session_rows, key=lambda r: (r["ts"], r["row"]))
+    first_entry = sess[0]["entry"]
+    per_ex: dict[str, float] = {}
+    net = slot_total = first_alloc = 0.0
+    n_sets = 0
+    for r in sess:
+        name = resolve_exercise(r, aliases)
+        met = _set_met(r, best.get(name))
+        active = r["reps"] * SEC_PER_REP if r["reps"] else (r["duration"] or 0)
+        slot = (active + _rest_seconds(met)) * r["sets"]
+        net += (met - 1) * slot
+        per_ex[name] = per_ex.get(name, 0.0) + (met - 1) * slot
+        slot_total += slot
+        n_sets += r["sets"]
+        if (first_entry and r["entry"] == first_entry) or (not first_entry and r is sess[0]):
+            first_alloc += slot
+
+    # A set's timestamp is when it was LOGGED (after doing it), so the first
+    # entry's own time is added to the span between first and last log.
+    wall = (sess[-1]["ts"] - sess[0]["ts"]).total_seconds() + first_alloc
+    duration = max(wall, slot_total)
+    idle = duration - slot_total
+    net += idle * (MET_IDLE - 1)
+
+    kcal = net * kg / 3600.0
+    ex_sum = sum(per_ex.values()) or 1.0
+    by_exercise = sorted(
+        ({"name": n, "kcal": _round5(kcal * v / ex_sum)} for n, v in per_ex.items()),
+        key=lambda e: e["kcal"], reverse=True)
+    return {
+        "kcal": _round5(kcal),
+        "low": _round5(kcal * (1 - BURN_RANGE)),
+        "high": _round5(kcal * (1 + BURN_RANGE)),
+        "minutes": max(1, int(round(duration / 60.0))),
+        "n_exercises": len(per_ex),
+        "n_sets": n_sets,
+        "bodyweight_lb": round(lb),
+        "assumed_bodyweight": assumed,
+        "by_exercise": by_exercise,
+    }
+
+
+def format_burn(est: dict) -> str:
+    """Markdown block appended to the reply when the workout ends."""
+    ex, st = est["n_exercises"], est["n_sets"]
+    head = (f"🔥 **{BURN_MARKER}:** ~{est['kcal']} active kcal (est. {est['low']}–{est['high']}) · "
+            f"{est['minutes']} min · {ex} exercise{'s' if ex != 1 else ''} · {st} set{'s' if st != 1 else ''}")
+    lines = [head]
+    if len(est["by_exercise"]) > 1:
+        lines.append("By lift: " + " · ".join(f"{e['name']} {e['kcal']}" for e in est["by_exercise"]))
+    basis = (f"Based on an assumed {est['bodyweight_lb']} lb. Log a weigh-in to tighten this."
+             if est["assumed_bodyweight"] else f"Based on your {est['bodyweight_lb']} lb weigh-in.")
+    lines.append(f"*{basis} Estimate from lift type, load and reps.*")   # the app renders *italic*, not _italic_
+    return "\n\n".join(lines)
+
+
 def build_snapshot(rows: list[dict], aliases: dict[str, str], now: datetime) -> str:
     """Compact per-exercise block injected into the prompt on workout turns."""
     stats = exercise_stats(rows, aliases, now)

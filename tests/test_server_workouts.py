@@ -432,6 +432,168 @@ def test_session_summary_unchanged_by_dropped_resend(env):
 
 
 # ---------------------------------------------------------------------------
+# End of workout: calorie estimate appended to the reply
+# ---------------------------------------------------------------------------
+
+def test_end_workout_appends_calorie_estimate(env):
+    sh, state, client = seed_session(env)
+    done, streamed = chat_streamed(client, state, "End workout", "Push day in the books. Great session!")
+    assert "Workout burn" in streamed and "active kcal" in streamed
+    assert "assumed 175 lb" in streamed                                     # no weigh-ins in this sheet
+    assert "WORKOUT ENDED" in state["prompt"]                                # coach told not to guess calories
+    assert "Workout burn" in sh.tabs["Chat_History"].rows[-1][2]             # stored, so the coach sees it later
+    assert streamed.index("Great session!") < streamed.index("Workout burn")  # estimate follows the wrap-up
+
+
+def test_end_workout_uses_latest_weigh_in(env):
+    sh, state, client = seed_session(env)
+    wt = sh.add_worksheet("Weight_Logs")
+    wt.append_row(["Timestamp", "Weight (lbs)"])
+    wt.rows += [["2026-10-01", "215"], ["2026-10-10", "212"]]
+    _, streamed = chat_streamed(client, state, "End workout", "Nice.")
+    assert "Based on your 212 lb weigh-in" in streamed
+
+
+def test_end_workout_is_reported_only_once(env):
+    sh, state, client = seed_session(env)
+    _, first = chat_streamed(client, state, "End workout", "Done!")
+    _, second = chat_streamed(client, state, "end the workout", "Already wrapped up.")
+    assert "Workout burn" in first and "Workout burn" not in second
+
+
+def test_end_workout_without_a_session_adds_nothing(env):
+    sh, state, client = env
+    _, streamed = chat_streamed(client, state, "End workout", "No workout logged today.")
+    assert "Workout burn" not in streamed
+
+
+def test_other_messages_never_get_the_estimate(env):
+    sh, state, client = seed_session(env)
+    _, streamed = chat_streamed(client, state, "chicken breast 6oz", "Logged.")
+    assert "Workout burn" not in streamed and "WORKOUT ENDED" not in state["prompt"]
+
+
+# ---------------------------------------------------------------------------
+# Chat reactions
+# ---------------------------------------------------------------------------
+
+def coach_reply(env, text="chicken breast 6oz", reply="Logged."):
+    """Send one message; return the stored timestamp of the coach's reply."""
+    sh, state, client = env
+    done, _ = chat_streamed(client, state, text, reply)
+    return done["assistant_ts"]
+
+
+def chat_rows(sh, role):
+    return [r for r in sh.tabs["Chat_History"].rows[1:] if r[1] == role]
+
+
+def react(client, ts, emoji):
+    return client.post("/api/chat/react", json={"target_ts": ts, "emoji": emoji})
+
+
+def test_done_event_returns_the_coach_reply_timestamp(env):
+    sh, state, client = env
+    ts = coach_reply(env)
+    assert ts == chat_rows(sh, "assistant")[-1][0]
+
+
+def test_react_endpoint_stores_a_reaction_row(env):
+    sh, state, client = env
+    ts = coach_reply(env)
+    r = react(client, ts, "👍")
+    assert r.status_code == 200 and r.json() == {"ok": True, "emoji": "👍"}
+    row = chat_rows(sh, "reaction")[-1]
+    assert json.loads(row[2]) == [{"text": "👍", "target": ts}]
+    hist = client.get("/api/chat/history").json()["messages"]
+    assert hist[-1]["role"] == "reaction" and hist[-1]["target"] == ts and hist[-1]["content"] == ["👍"]
+
+
+def test_react_endpoint_validation(env):
+    sh, state, client = env
+    ts = coach_reply(env)
+    assert react(client, ts, "🍕").status_code == 400                     # not in the set
+    assert react(client, ts, "👍🏽").status_code == 400                    # must be the canonical emoji
+    assert react(client, "not a timestamp", "👍").status_code == 400
+    assert react(client, "2020-01-01 00:00:00", "👍").status_code == 404   # no such coach message
+    sh.tabs["Chat_History"].rows.append(["2026-11-06 03:00:00", "user", json.dumps([{"text": "hi"}])])
+    server._invalidate("chat_history_ed")
+    assert react(client, "2026-11-06 03:00:00", "👍").status_code == 404   # only coach messages
+    assert react(client, ts, "").status_code == 200                        # "" removes a reaction
+    assert chat_rows(sh, "reaction")[-1][2].startswith('[{"text": ""')
+
+
+def test_typed_reaction_emoji_skips_the_ai_and_targets_the_last_coach_reply(env):
+    sh, state, client = env
+    ts = coach_reply(env)
+    state["prompt"] = ""
+    users_before = len(chat_rows(sh, "user"))
+    done, streamed = chat_streamed(client, state, "👍", "SHOULD NOT BE USED")
+    assert done["reaction"] == "👍" and done["target_ts"] == ts
+    assert state["prompt"] == ""                                            # the model was never called
+    assert streamed == "" and len(chat_rows(sh, "user")) == users_before    # no user bubble, no reply
+    assert json.loads(chat_rows(sh, "reaction")[-1][2]) == [{"text": "👍", "target": ts}]
+
+
+def test_typed_skin_tone_variant_is_normalised(env):
+    sh, state, client = env
+    coach_reply(env)
+    done, _ = chat_streamed(client, state, "👍🏽", "unused")
+    assert done["reaction"] == "👍"
+
+
+def test_non_reaction_emoji_still_goes_to_the_coach(env):
+    sh, state, client = env
+    coach_reply(env)
+    state["prompt"] = ""
+    done, streamed = chat_streamed(client, state, "🥤", "Usual shake logged.")
+    assert "reaction" not in done and state["prompt"] != "" and "Usual shake logged." in streamed
+
+
+def test_reaction_emoji_with_no_coach_message_yet_is_a_normal_message(env):
+    sh, state, client = env
+    done, streamed = chat_streamed(client, state, "👍", "Hi there!")
+    assert "reaction" not in done and "Hi there!" in streamed
+
+
+def test_reaction_does_not_break_workout_follow_up_detection(env):
+    sh, state, client = seed_session(env)
+    ts = chat_rows(sh, "assistant")[-1][0]
+    react(client, ts, "💪")
+    chat_streamed(client, state, "sorry I misread the stack, it was actually one ten not one hundred", "Fixed.")
+    assert "WORKOUT MODE" in state["prompt"]                               # last coach turn was still a workout turn
+
+
+def test_model_sees_only_the_latest_reaction_per_message(monkeypatch):
+    import server
+    sent = {}
+
+    class FakeChats:
+        def create(self, model, config, history):
+            sent["history"] = history
+            return object()
+
+    monkeypatch.setattr(server, "_get_gemini", lambda: type("C", (), {"chats": FakeChats()})())
+    day = server.datetime.now(server.EASTERN).strftime("%Y-%m-%d")
+    t = lambda hms: f"{day} {hms}"
+    history = [
+        {"role": "user", "content": ["chicken breast 6oz"], "timestamp": t("12:00:00"), "target": ""},
+        {"role": "assistant", "content": ["Logged the chicken."], "timestamp": t("12:00:05"), "target": ""},
+        {"role": "reaction", "content": ["👍"], "timestamp": t("12:01:00"), "target": t("12:00:05")},
+        {"role": "reaction", "content": ["❤️"], "timestamp": t("12:02:00"), "target": t("12:00:05")},   # replaces 👍
+        {"role": "assistant", "content": ["Shake logged."], "timestamp": t("12:05:05"), "target": ""},
+        {"role": "reaction", "content": ["👎"], "timestamp": t("12:06:00"), "target": t("12:05:05")},
+        {"role": "reaction", "content": [""], "timestamp": t("12:07:00"), "target": t("12:05:05")},      # removed
+    ]
+    server._make_chat_session("gemini-test", "system", history)
+    turns = [(c.role, c.parts[0].text) for c in sent["history"]]
+    notes = [txt for role, txt in turns if "reacted" in txt]
+    assert len(notes) == 1                                                  # ❤️ only: 👍 replaced, 👎 removed
+    assert "❤️" in notes[0] and "Logged the chicken." in notes[0] and "No reply is needed" in notes[0]
+    assert all(role == "user" for role, txt in turns if "reacted" in txt)
+
+
+# ---------------------------------------------------------------------------
 # Train tab endpoints + in-app alias editing
 # ---------------------------------------------------------------------------
 

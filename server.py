@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from google import genai
 
 import persona
+import reactions
 import workouts
 from constants import (
     DEFAULT_MODE,
@@ -610,7 +611,8 @@ def _read_persistent_chat(user_id: str = DEFAULT_USER) -> list[dict]:
                 parts = json.loads(row[2])
                 content = [p.get("text", "") for p in parts]
                 history.append({"role": str(row[1]), "content": content, "timestamp": str(row[0]),
-                                "mode": str(row[3]).strip() if len(row) > 3 else ""})
+                                "mode": str(row[3]).strip() if len(row) > 3 else "",
+                                "target": str(parts[0].get("target", "")) if parts else ""})
             except Exception:
                 continue
         return history
@@ -632,21 +634,28 @@ def _ensure_chat_mode_col(ws, user_id: str):
     _chat_mode_col_ready.add(user_id)
 
 
-def _log_chat_to_sheet(role: str, content, user_id: str = DEFAULT_USER, mode: str = ""):
-    """Append a chat row.  `mode` ("workout" or "") tags assistant turns so the
-    next message can tell whether the coach was mid-workout."""
+def _log_chat_to_sheet(role: str, content, user_id: str = DEFAULT_USER, mode: str = "",
+                       extra: dict | None = None) -> str:
+    """Append a chat row and return its timestamp ("" if it couldn't be written).
+
+    `mode` ("workout" or "") tags assistant turns so the next message can tell
+    whether the coach was mid-workout.  `extra` adds fields to the first part
+    (reaction rows carry {"target": <timestamp of the message reacted to>}).
+    """
     try:
         sh = _get_sh(user_id)
         try:
             ws = sh.worksheet(WS_CHAT_HISTORY)
         except Exception:
-            return
+            return ""
         if isinstance(content, str):
             parts = [{"text": content}]
         else:
             parts = []
             for item in content:
                 parts.append({"text": str(item) if not isinstance(item, bytes) else "📷 *Photo attached*"})
+        if extra and parts:
+            parts[0].update(extra)
         ts = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M:%S")
         row = [ts, role, json.dumps(parts)]
         if mode:
@@ -657,8 +666,9 @@ def _log_chat_to_sheet(role: str, content, user_id: str = DEFAULT_USER, mode: st
                 log.warning("_log_chat_to_sheet: could not add Mode column: %s", e)
         ws.append_row(row)
         _invalidate(f"chat_history_{user_id}")
+        return ts
     except Exception:
-        pass
+        return ""
 
 
 def _log_to_sheet(item: str, calories: int, protein: int, density: str, emoji: str = "🍽️", user_id: str = DEFAULT_USER, logged_at: str | None = None) -> bool:
@@ -979,6 +989,27 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
     except Exception as e:
         log.error("_apply_workout_directive failed: %s", e)
         return None
+
+
+def _workout_burn_notice(uid: str, history: list) -> str:
+    """Markdown calorie estimate for today's latest session, or "" when there's
+    no session today or it was already reported (a second "end workout")."""
+    rows, aliases = _workout_rows_and_aliases(uid)
+    sess = workouts.latest_session_rows(rows, datetime.now(EASTERN).replace(tzinfo=None))
+    if not sess:
+        return ""
+    start = sess[0]["ts"]
+    for h in history:
+        if h.get("role") in ("assistant", "model") and workouts.BURN_MARKER in " ".join(h.get("content", [])):
+            try:
+                if datetime.strptime(h.get("timestamp", ""), "%Y-%m-%d %H:%M:%S") >= start:
+                    return ""
+            except ValueError:
+                continue
+    weights = _cached(f"weight_history_{uid}", 3600, lambda: _read_weight_history(uid), empty_ttl=30)
+    lb = weights[-1]["weight"] if weights else None
+    est = workouts.estimate_calories(sess, rows, aliases, lb)
+    return "\n\n" + workouts.format_burn(est) if est else ""
 
 
 def _is_workout_turn(text: str, history: list, aliases: dict[str, str]) -> bool:
@@ -1494,19 +1525,31 @@ def _make_chat_session(model_id: str, system_prompt: str, history: list):
     genai_history = []
     seen_prior_day = False
     boundary_done = False
-    for msg in history:
+    # Reactions: only the LATEST one per message counts (a changed or removed
+    # reaction replaces the earlier row), shown to the model as a short user note.
+    reply_text = {str(m.get("timestamp", "")): " ".join(m.get("content", []))
+                  for m in history if m.get("role") == "assistant"}
+    final_reaction = {m.get("target"): i for i, m in enumerate(history) if m.get("role") == "reaction"}
+    for i, msg in enumerate(history):
         ts = str(msg.get("timestamp", ""))
         msg_date = ts[:10]
         is_today = (msg_date == today_key)
-        role = "model" if msg["role"] == "assistant" else msg["role"]
+        role = "model" if msg["role"] == "assistant" else "user" if msg["role"] == "reaction" else msg["role"]
 
         texts = []
-        for c in msg.get("content", []):
-            if isinstance(c, str) and c.strip():
-                txt = c
-                if not is_today and role == "model":
-                    txt = _strip_markdown_tables(txt)
-                texts.append(txt)
+        if msg["role"] == "reaction":
+            emoji = (msg.get("content") or [""])[0].strip()
+            if emoji and final_reaction.get(msg.get("target")) == i:
+                quoted = " ".join(reply_text.get(msg.get("target"), "").split())[:120]
+                texts.append(f'[The user reacted {emoji} to your earlier message'
+                             + (f': "{quoted}"' if quoted else "") + ". No reply is needed.]")
+        else:
+            for c in msg.get("content", []):
+                if isinstance(c, str) and c.strip():
+                    txt = c
+                    if not is_today and role == "model":
+                        txt = _strip_markdown_tables(txt)
+                    texts.append(txt)
 
         if not texts:
             if not is_today and msg_date:
@@ -1804,6 +1847,36 @@ async def clear_chat(user_id: str = Query(DEFAULT_USER)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+class ReactRequest(BaseModel):
+    target_ts: str
+    emoji: str              # one of reactions.REACTIONS, or "" to remove the reaction
+    user_id: str = DEFAULT_USER
+
+
+def _store_reaction(uid: str, target_ts: str, emoji: str) -> bool:
+    ok = bool(_log_chat_to_sheet("reaction", emoji, uid, extra={"target": target_ts}))
+    _invalidate(f"chat_history_{uid}")
+    return ok
+
+
+@app.post("/api/chat/react")
+async def chat_react(req: ReactRequest):
+    """React to a coach message.  No AI call: the reaction is stored as a chat
+    row and shows up as context on the coach's next turn."""
+    uid = req.user_id if req.user_id in USER_CONFIGS else DEFAULT_USER
+    emoji, target = req.emoji.strip(), req.target_ts.strip()
+    if not reactions.valid_reaction(emoji):
+        raise HTTPException(status_code=400, detail="Unsupported reaction.")
+    if not reactions.TS_RE.match(target):
+        raise HTTPException(status_code=400, detail="Bad message reference.")
+    history = _cached(f"chat_history_{uid}", 600, lambda: _read_persistent_chat(uid))
+    if not any(m["role"] == "assistant" and m["timestamp"] == target for m in history):
+        raise HTTPException(status_code=404, detail="That message isn't available to react to.")
+    if not _store_reaction(uid, target, emoji):
+        raise HTTPException(status_code=500, detail="Couldn't save the reaction. Try again.")
+    return {"ok": True, "emoji": emoji}
+
+
 class DeleteLogsRequest(BaseModel):
     timestamps: list[str]
     user_id: str = DEFAULT_USER
@@ -1865,6 +1938,23 @@ async def chat(
     user_id: str        = Form(DEFAULT_USER),
 ):
     uid = user_id if user_id in USER_CONFIGS else DEFAULT_USER
+
+    # A lone reaction emoji from the phone's emoji keyboard is a reaction to the
+    # coach's last message, not a chat message: store it and skip the AI call.
+    reaction = reactions.normalize_reaction(text)
+    if reaction and not (image and image.filename):
+        chat_rows = _cached(f"chat_history_{uid}", 600, lambda: _read_persistent_chat(uid))
+        prev = next((m for m in reversed(chat_rows) if m["role"] == "assistant"), None)
+        if prev and _store_reaction(uid, prev["timestamp"], reaction):
+            event = {"done": True, "reaction": reaction, "target_ts": prev["timestamp"],
+                     "logged": [], "workout": None}
+
+            async def reaction_only():
+                yield f"data: {json.dumps(event)}\n\n"
+
+            return StreamingResponse(reaction_only(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
     schedule     = _cached(f"schedule_{uid}",     600, lambda: _read_fasting_schedule(uid))
     goals        = _cached(f"goals_{uid}",        600, lambda: _read_user_goals(uid))
     today_logs   = _cached(f"today_logs_{uid}",    60, lambda: _read_today_logs(uid))
@@ -1906,6 +1996,12 @@ async def chat(
             workouts.build_snapshot(w_rows, aliases, w_now),
             sorted(workouts.canonical_names(w_rows, aliases)),
         )
+
+    if workouts.workout_over_signal(text):
+        system_prompt += (
+            "\n\n### WORKOUT ENDED\n"
+            "The user just finished their workout. Reply briefly. The server will append the calorie-burn "
+            "estimate after your reply, so do NOT state, estimate or compare calories burned yourself.\n")
 
     # Read image bytes if provided
     image_bytes = None
@@ -2011,6 +2107,13 @@ async def chat(
             full_response += notice
             yield f"data: {json.dumps({'token': notice})}\n\n"
 
+        # End of workout: append the server-computed calorie estimate.
+        if workouts.workout_over_signal(text):
+            burn = _workout_burn_notice(uid, history)
+            if burn:
+                full_response += burn
+                yield f"data: {json.dumps({'token': burn})}\n\n"
+
         # Log a display-clean copy to history — directive blocks (meal-log array,
         # reservation object) are stripped so raw JSON never sits in the chat
         # sheet or feeds back into a later turn's history. Parsing above and the
@@ -2019,7 +2122,7 @@ async def chat(
         # turn means the model took the food path) so a follow-up like "yes" or
         # "that was actually 110" keeps workout context next message.
         coach_mode = "workout" if workout_turn and not meal_log else ""
-        _log_chat_to_sheet("assistant", _strip_directive_blocks(full_response), uid, mode=coach_mode)
+        assistant_ts = _log_chat_to_sheet("assistant", _strip_directive_blocks(full_response), uid, mode=coach_mode)
         _invalidate(f"chat_history_{uid}")
 
         # Write meal entries to sheet
@@ -2079,7 +2182,7 @@ async def chat(
                 )
 
         # --- Workout log / correction / deletion ---
-        yield f"data: {json.dumps({'done': True, 'logged': logged_items, 'workout': workout_result})}\n\n"
+        yield f"data: {json.dumps({'done': True, 'logged': logged_items, 'workout': workout_result, 'assistant_ts': assistant_ts})}\n\n"
 
     return StreamingResponse(
         generate(),

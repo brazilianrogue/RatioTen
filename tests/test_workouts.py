@@ -536,6 +536,98 @@ def test_has_digits():
 
 
 # ---------------------------------------------------------------------------
+# Calories burned
+# ---------------------------------------------------------------------------
+
+def test_calories_real_oct12_session():
+    rows = oct12_session()
+    e = w.estimate_calories(rows, rows, {}, 212)
+    assert 130 <= e["kcal"] <= 250                         # plausible for ~37 min of lifting at 212 lb
+    assert e["low"] < e["kcal"] < e["high"]
+    assert (e["n_exercises"], e["n_sets"], e["minutes"]) == (4, 14, 37)
+    assert e["assumed_bodyweight"] is False and e["bodyweight_lb"] == 212
+    assert abs(sum(x["kcal"] for x in e["by_exercise"]) - e["kcal"]) <= 10   # per-lift split adds up (5-kcal rounding)
+    assert e["by_exercise"][0]["kcal"] >= e["by_exercise"][-1]["kcal"]       # sorted biggest first
+
+
+def test_calories_scale_with_bodyweight():
+    rows = oct12_session()
+    light = w.estimate_calories(rows, rows, {}, 150)["kcal"]
+    heavy = w.estimate_calories(rows, rows, {}, 250)["kcal"]
+    assert heavy > light
+
+
+def test_calories_assumed_bodyweight_when_none():
+    rows = oct12_session()
+    e = w.estimate_calories(rows, rows, {}, None)
+    assert e["assumed_bodyweight"] is True and e["bodyweight_lb"] == w.DEFAULT_BODYWEIGHT_LB
+    assert "assumed 175 lb" in w.format_burn(e)
+
+
+def test_calories_heavier_relative_load_burns_more():
+    # Same sets/reps/time; the only difference is how heavy the lift is vs the lifter's own best.
+    history = w.parse_rows(sheet([(ts(10), "S-0", "E-0", "Squat", "squat", 200, 5, "", 1)]))
+    def session(weight):
+        return w.parse_rows(sheet([(today_at(17), "S-1", "E-1", "Squat", "squat", weight, 5, "", 4)]))
+    heavy_rows, light_rows = session(190), session(80)
+    heavy = w.estimate_calories(heavy_rows, history + heavy_rows, {}, 180)["kcal"]
+    light = w.estimate_calories(light_rows, history + light_rows, {}, 180)["kcal"]
+    assert heavy > light
+
+
+def test_calories_time_between_exercises_counts_as_light_activity():
+    def session(gap_min):
+        return w.parse_rows(sheet([
+            (today_at(16, 0), "S-1", "E-1", "Squat", "squat", 135, 8, "", 3),
+            (today_at(16, gap_min), "S-1", "E-2", "Bench Press", "bench", 115, 8, "", 3),
+        ]))
+    tight, spread = session(10), session(50)
+    k_tight = w.estimate_calories(tight, tight, {}, 180)
+    k_spread = w.estimate_calories(spread, spread, {}, 180)
+    assert k_spread["minutes"] > k_tight["minutes"] and k_spread["kcal"] > k_tight["kcal"]
+
+
+def test_calories_single_entry_duration_is_its_own_set_time():
+    rows = w.parse_rows(sheet([(today_at(17), "S-1", "E-1", "Dead Hang", "dead hang", "", "", 40, 3)]))
+    e = w.estimate_calories(rows, rows, {}, 180)
+    assert e["minutes"] == 5                                # 3 holds x (40 s hold + 60 s rest) = 300 s
+    assert e["kcal"] > 0
+
+
+def test_calories_assisted_and_bodyweight_and_timed_all_count():
+    rows = w.parse_rows(sheet([
+        (today_at(17, 0), "S-1", "E-1", "Assisted Dip", "assisted dips", -35, 12, "", 3),
+        (today_at(17, 6), "S-1", "E-2", "Push-up", "pushups", "", 20, "", 3),
+        (today_at(17, 12), "S-1", "E-3", "Dead Hang", "dead hang", "", "", 40, 2),
+    ]))
+    e = w.estimate_calories(rows, rows, {}, 180)
+    assert {x["name"] for x in e["by_exercise"]} == {"Assisted Dip", "Push-up", "Dead Hang"} and e["kcal"] > 0
+
+
+def test_calories_none_for_empty_session():
+    assert w.estimate_calories([], [], {}, 180) is None
+
+
+def test_latest_session_rows_picks_todays_latest_only():
+    rows = summary_rows()
+    got = w.latest_session_rows(rows, NOW)
+    assert {r["session"] for r in got} == {"S-3"} and len(got) == 5
+    assert w.latest_session_rows([], NOW) == []
+    old = w.parse_rows(sheet([(ts(2), "S-2", "E-2", "Lat Pulldown", "lat pulldowns", 100, 8, "", 3)]))
+    assert w.latest_session_rows(old, NOW) == []
+
+
+def test_format_burn_layout():
+    rows = oct12_session()
+    text = w.format_burn(w.estimate_calories(rows, rows, {}, 212))
+    assert text.startswith("🔥 **Workout burn:** ~") and "active kcal" in text
+    assert "By lift:" in text and "Based on your 212 lb weigh-in." in text
+    assert text.rstrip().endswith("reps.*") and "_Based" not in text      # the chat renders *italic*, not _italic_
+    one = w.parse_rows(sheet([(today_at(17), "S-1", "E-1", "Dead Hang", "dead hang", "", "", 40, 3)]))
+    assert "By lift:" not in w.format_burn(w.estimate_calories(one, one, {}, 180))
+
+
+# ---------------------------------------------------------------------------
 # Intent detection
 # ---------------------------------------------------------------------------
 

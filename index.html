@@ -417,6 +417,26 @@ button.sess-h { cursor: pointer; }
 .bubble td { padding:3px 7px; border-bottom:1px solid rgba(255,255,255,0.04); color:#c8c8d4; }
 .bubble td:not(:first-child) { white-space:nowrap; }
 .typing { opacity:0.5; font-style:italic; }
+
+/* ── Reactions: tap a coach message to react ─────────────────────────────── */
+.bubble-row.assistant { flex-direction: column; align-items: flex-start; }
+.bubble-row[data-ts] .bubble { cursor: pointer; }
+.bubble-row[data-ts] .bubble:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.react-badge {
+  position: relative; z-index: 1; margin: -7px 0 0 10px; padding: 0 6px;
+  font-size: 0.8rem; line-height: 1.5; background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+}
+.react-bar {
+  display: flex; gap: 2px; margin: 5px 0 2px 4px; padding: 3px 5px;
+  background: var(--card2); border: 1px solid rgba(255,255,255,0.12); border-radius: 22px;
+  box-shadow: 0 4px 14px rgba(0,0,0,0.4);
+}
+.react-bar button { background: none; border: 0; font-size: 1.25rem; line-height: 1; padding: 5px 7px; border-radius: 50%; cursor: pointer; font-family: var(--font); }
+.react-bar button.on { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.react-bar button:active { transform: scale(1.2); }
+.react-bar button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+@media (prefers-reduced-motion: no-preference) { .react-bar { animation: react-pop .14s ease-out; } }
+@keyframes react-pop { from { opacity: 0; transform: translateY(-4px) scale(.96); } }
 #chat-empty { color:var(--muted); font-size:0.8rem; text-align:center; padding:24px 0; }
 
 /* ── Section headers ──────────────────────────────────────────────────── */
@@ -1749,13 +1769,21 @@ async function loadChatHistory() {
       return;
     }
     empty.style.display = 'none';
-    msgs.forEach(msg => appendBubble(msg.role, msg.content.join('\n'), false, false));
+    // Reactions are stored as their own rows; the latest one per message wins.
+    const reacted = {};
+    msgs.forEach(m => { if (m.role === 'reaction') reacted[m.target] = (m.content[0] || '').trim(); });
+    msgs.forEach(msg => {
+      if (msg.role === 'reaction') return;
+      const isCoach = msg.role === 'assistant';
+      const bub = appendBubble(msg.role, msg.content.join('\n'), false, false, isCoach ? msg.timestamp : '');
+      if (isCoach) setReactionBadge(bub.parentElement, reacted[msg.timestamp] || '');
+    });
     // Scroll only the inner list — leave #content at top so dashboard is visible on load
     document.getElementById('chat-list').scrollTop = document.getElementById('chat-list').scrollHeight;
   } catch(e) {}
 }
 
-function appendBubble(role, text, streaming = false, scroll = true) {
+function appendBubble(role, text, streaming = false, scroll = true, ts = '') {
   const list  = document.getElementById('chat-list');
   const empty = document.getElementById('chat-empty');
   empty.style.display = 'none';
@@ -1766,9 +1794,103 @@ function appendBubble(role, text, streaming = false, scroll = true) {
   bub.innerHTML = streaming ? '…' : mdToHtml(text);
   row.appendChild(bub);
   list.appendChild(row);
+  if (ts) tagReactable(row, ts);
   if (scroll) scrollChat();
   return bub;
 }
+
+// ── Reactions ──────────────────────────────────────────────────────────────
+// Six reactions (thumbs up/down and heart are required; laugh, fire and strong
+// suit a fitness coach).  A reaction is stored, never sent to the AI.
+const REACTIONS = [['👍', 'Thumbs up'], ['👎', 'Thumbs down'], ['❤️', 'Heart'],
+                   ['😂', 'Laugh'], ['🔥', 'Fire'], ['💪', 'Strong']];
+const _REACT_IGNORED = /[\uFE0F\u200D\s\u{1F3FB}-\u{1F3FF}]/gu;   // variation selector, joiner, space, skin tones
+const REACTION_BASE = Object.fromEntries(REACTIONS.map(([e]) => [e.replace(_REACT_IGNORED, ''), e]));
+
+function normalizeReaction(text) {                 // "👍🏽" -> "👍", "ok" -> null
+  return REACTION_BASE[String(text || '').replace(_REACT_IGNORED, '')] || null;
+}
+
+function tagReactable(row, ts) {
+  row.dataset.ts = ts;
+  const bub = row.querySelector('.bubble');
+  bub.tabIndex = 0;
+  bub.setAttribute('aria-haspopup', 'menu');
+}
+
+function setReactionBadge(row, emoji) {
+  row.dataset.reaction = emoji || '';
+  const old = row.querySelector('.react-badge');
+  if (old) old.remove();
+  if (!emoji) return;
+  const b = document.createElement('span');
+  b.className = 'react-badge';
+  b.textContent = emoji;
+  b.setAttribute('aria-label', 'You reacted ' + emoji);
+  row.appendChild(b);
+}
+
+function closeReactBars() {
+  document.querySelectorAll('.react-bar').forEach(b => b.remove());
+}
+
+function toggleReactBar(row) {
+  const wasOpen = !!row.querySelector('.react-bar');
+  closeReactBars();
+  if (wasOpen) return;
+  const bar = document.createElement('div');
+  bar.className = 'react-bar';
+  bar.setAttribute('role', 'menu');
+  bar.setAttribute('aria-label', 'React to this message');
+  const current = row.dataset.reaction || '';
+  REACTIONS.forEach(([emoji, name]) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = emoji;
+    btn.setAttribute('role', 'menuitem');
+    btn.setAttribute('aria-label', name);
+    if (emoji === current) btn.classList.add('on');
+    btn.addEventListener('click', ev => { ev.stopPropagation(); sendReaction(row, emoji); closeReactBars(); });
+    bar.appendChild(btn);
+  });
+  row.appendChild(bar);
+  bar.scrollIntoView({ block: 'nearest' });
+}
+
+// toggle=true: picking the current reaction again removes it (bar taps).
+// toggle=false: typed emoji always sets it.
+async function sendReaction(row, emoji, toggle = true) {
+  const prev = row.dataset.reaction || '';
+  const next = (toggle && emoji === prev) ? '' : emoji;
+  setReactionBadge(row, next);                    // optimistic
+  try {
+    const r = await fetch('/api/chat/react', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target_ts: row.dataset.ts, emoji: next, user_id: getUserId() }),
+    });
+    if (!r.ok) throw new Error('bad status');
+  } catch (e) {
+    setReactionBadge(row, prev);                  // could not save: put it back
+  }
+}
+
+document.getElementById('chat-list').addEventListener('click', e => {
+  const bub = e.target.closest('.bubble-row[data-ts] .bubble');
+  if (!bub || e.target.closest('a')) return;
+  if (window.getSelection && String(window.getSelection()).length) return;   // selecting text, not tapping
+  toggleReactBar(bub.parentElement);
+});
+document.getElementById('chat-list').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' && e.key !== ' ') return;
+  const bub = e.target.closest('.bubble-row[data-ts] .bubble');
+  if (!bub) return;
+  e.preventDefault();
+  toggleReactBar(bub.parentElement);
+});
+document.addEventListener('click', e => {
+  if (!e.target.closest('.react-bar') && !e.target.closest('.bubble-row[data-ts] .bubble')) closeReactBars();
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeReactBars(); });
 
 function scrollChat() {
   const list = document.getElementById('chat-list');
@@ -1807,9 +1929,19 @@ async function submitChat() {
   const text  = input.value.trim();
   if (!text) return;
   input.value = '';
+  closeReactBars();
+
+  // A lone reaction emoji (typed from the phone's emoji keyboard) reacts to the
+  // coach's last message instead of being sent as a chat message.
+  const typedReaction = state.pendingImage ? null : normalizeReaction(text);
+  if (typedReaction) {
+    const coachRows = document.querySelectorAll('.bubble-row.assistant[data-ts]');
+    const lastCoach = coachRows[coachRows.length - 1];
+    if (lastCoach) { sendReaction(lastCoach, typedReaction, false); return; }
+  }
 
   // Show user bubble
-  appendBubble('user', text + (state.pendingImage ? '\n📷 *Photo attached*' : ''));
+  const userBub = appendBubble('user', text + (state.pendingImage ? '\n📷 *Photo attached*' : ''));
 
   // Show typing bubble for assistant
   const assistantBub = appendBubble('assistant', '', true);
@@ -1846,6 +1978,15 @@ async function submitChat() {
             assistantBub.innerHTML = mdToHtml(full);
             scrollChat();
           } else if (evt.done) {
+            if (evt.reaction) {
+              // Server treated the message as a reaction: no chat bubbles, badge on the target.
+              userBub.parentElement.remove();
+              assistantBub.parentElement.remove();
+              const target = document.querySelector(`.bubble-row[data-ts="${CSS.escape(evt.target_ts)}"]`);
+              if (target) setReactionBadge(target, evt.reaction);
+            } else if (evt.assistant_ts) {
+              tagReactable(assistantBub.parentElement, evt.assistant_ts);   // the new reply can be reacted to now
+            }
             // Refresh dashboard totals after logging
             if ((evt.logged && evt.logged.length > 0) || evt.workout) {
               loadDashboard();
