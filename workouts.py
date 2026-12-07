@@ -257,7 +257,9 @@ def _top_key(kind: str):
 
 
 def _fmt_top(row: dict, kind: str) -> str:
-    if kind == "weighted":
+    # A "weighted" exercise can still have an unweighted top set, e.g. an
+    # assisted lift (negative weights) where one set was done unassisted.
+    if kind == "weighted" and row["weight"]:
         if row["reps"]:
             return f"{_fmt_num(row['weight'])}×{row['reps']}"
         return f"{_fmt_num(row['weight'])} lb × {_fmt_dur(row['duration'] or 0)}"

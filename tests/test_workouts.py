@@ -220,6 +220,19 @@ def test_weight_tie_broken_by_reps():
     assert w.exercise_stats(rows, {}, NOW)["Squat"]["pr"] == "185×7"
 
 
+def test_unweighted_top_set_in_weighted_exercise_does_not_crash():
+    # Assisted dips (negative weight) plus one unassisted set: the unassisted
+    # set ranks as the top set but has no weight (crashed /api/chat, Dec 7).
+    rows = w.parse_rows(sheet([
+        (ts(2), "S-1", "E-1", "Dip", "assisted dips", -50, 8, "", 3),
+        (ts(1), "S-2", "E-2", "Dip", "dips", "", 6, "", 1),
+    ]))
+    stats = w.exercise_stats(rows, {}, NOW)
+    assert stats["Dip"]["kind"] == "weighted"
+    assert stats["Dip"]["pr"] == "6 reps"
+    w.build_snapshot(rows, {}, NOW)
+
+
 def test_bodyweight_and_timed_have_no_working_weight():
     rows = w.parse_rows(sheet([
         (ts(3), "S-1", "E-1", "Push-up", "pushups", "", 20, "", 4),
