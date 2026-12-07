@@ -958,13 +958,16 @@ def parse_workout_directive(raw: str) -> Optional[dict]:
                 return {"error": "a set was missing its reps (or time)"}
             if not exp:
                 continue
-            if is_assisted_name(exercise) and any(w is None for w, _, _ in exp):
+            # A "log" goes through stage_changes() instead, which asks the user.
+            if (action != "log" and is_assisted_name(exercise)
+                    and any(w is None for w, _, _ in exp)):
                 return {"error": "an assisted set was missing its assistance weight (use 0 for none)"}
             entries.append({
                 "exercise": exercise,
                 "raw": raw_phrase,
                 "sets": exp,
                 "remap": bool(e.get("remap")) and bool(exercise),
+                "keep": bool(e.get("keep_exercise")),
             })
         if action != "delete_last" and not entries:
             return {"error": "no valid sets were found"}
@@ -1036,9 +1039,125 @@ def split_repeats(entries: list[dict], session_rows: list[dict], aliases: dict[s
 def _weight_cell(weight: Optional[float], canon: str):
     """Sheet value for a weight.  0 is written as 0 on an assisted machine (no
     assistance is a real value); elsewhere a zero/absent weight stays blank."""
-    if weight is None or (weight == 0 and not is_assisted_name(canon)):
+    # Assisted: 0 = no assistance.  A missing weight only gets this far after
+    # the user chose to keep the set on the assisted exercise (stage_changes).
+    if is_assisted_name(canon) and not weight:
+        return 0
+    if not weight:
         return ""
     return int(weight) if float(weight).is_integer() else weight
+
+
+# ---------------------------------------------------------------------------
+# Stage changes: assisted -> bodyweight -> weighted
+# ---------------------------------------------------------------------------
+
+STAGES = ("assisted", "bodyweight", "weighted")
+_STAGE_PREFIX = re.compile(r"^(assisted|weighted)\s+", re.I)
+
+
+def base_name(name: str) -> str:
+    """"Assisted Dip" / "Weighted Dip" -> "Dip"."""
+    return _STAGE_PREFIX.sub("", str(name or "").strip())
+
+
+def stage_name(name: str, stage: str) -> str:
+    """The exercise name for `name` done at another stage."""
+    base = base_name(name)
+    return base if stage == "bodyweight" else f"{stage.title()} {base}"
+
+
+def exercise_stage(name: str, ex_rows: list[dict]) -> Optional[str]:
+    """Which stage an existing exercise is tracked at, or None (new / timed / mixed)."""
+    low = str(name or "").strip().lower()
+    if low.startswith("assisted"):
+        return "assisted"
+    if low.startswith("weighted"):
+        return "weighted"
+    rep_rows = [r for r in ex_rows if r["reps"]]
+    if not rep_rows:
+        return None
+    if _assisted(rep_rows):
+        return "assisted"
+    if any((r["weight"] or 0) > 0 for r in rep_rows):
+        return "weighted"
+    if all(r["weight"] is None for r in rep_rows):
+        return "bodyweight"
+    return None
+
+
+def set_stage(weight: Optional[float], ex_stage: str) -> str:
+    if weight is None:
+        return "bodyweight"
+    if weight < 0:
+        return "assisted"
+    if weight == 0:      # 0 on the assisted machine is still the assisted exercise
+        return "assisted" if ex_stage == "assisted" else "bodyweight"
+    return "weighted"
+
+
+def _last_weight_text(ex_rows: list[dict]) -> Optional[str]:
+    weighted = [r for r in ex_rows if r["weight"] is not None and r["reps"]]
+    if not weighted:
+        return None
+    r = max(weighted, key=lambda r: r["ts"])
+    w = r["weight"]
+    load = "no assist" if w == 0 else f"{_fmt_num(abs(w))} lb assist" if w < 0 else f"{_fmt_num(w)} lb"
+    return f"{load} × {r['reps']} on {r['ts']:%b} {r['ts'].day}"
+
+
+def stage_changes(entries: list[dict], rows: list[dict],
+                  aliases: dict[str, str]) -> tuple[list[dict], list[dict]]:
+    """Hold back entries whose sets move an exercise UP a stage.
+
+    Assisted Dip logged with no weight (or a positive one), or a bodyweight
+    exercise logged with added weight, is probably a new exercise ("Dip",
+    "Weighted Dip"), so it is not saved; the user is asked instead.  An entry
+    carrying keep=True (the user said to keep it) is saved as is.
+
+    Returns (entries to save, suggestions).
+    """
+    by_ex: dict[str, list[dict]] = {}
+    for r in rows:
+        by_ex.setdefault(resolve_exercise(r, aliases), []).append(r)
+
+    kept, held = [], []
+    for e in entries:
+        canon = resolve_canonical(e["raw"], e["exercise"], aliases)
+        ex_rows = by_ex.get(canon, [])
+        cur = exercise_stage(canon, ex_rows)
+        if e.get("keep") or cur is None:
+            kept.append(e)
+            continue
+        ups = [set_stage(w, cur) for w, reps, _ in e["sets"] if reps]
+        ups = [st for st in ups if STAGES.index(st) > STAGES.index(cur)]
+        if not ups:
+            kept.append(e)
+            continue
+        to = max(ups, key=STAGES.index)
+        held.append({
+            "exercise": canon, "from": cur, "to": to, "suggest": stage_name(canon, to),
+            "sets": ", ".join(fmt_set({"weight": w, "reps": r, "duration": d, "sets": 1})
+                              for w, r, d in e["sets"]),
+            "last": _last_weight_text(ex_rows),
+            "raw": e["raw"],
+        })
+    return kept, held
+
+
+def stage_notice(held: list[dict]) -> str:
+    """Chat text asking the user about held entries (also read by the coach next turn)."""
+    parts = []
+    for h in held:
+        what = "with no assistance weight" if h["to"] == "bodyweight" else "with added weight"
+        last = f" (last logged: {h['last']})" if h["last"] else ""
+        keep = ("tell me the assistance (0 if none) to keep it as"
+                if h["from"] == "assisted" and h["to"] == "bodyweight" else "say **keep** to log it as")
+        parts.append(
+            f"🆕 **New exercise?** Not saved yet: {h['sets']} for **{h['exercise']}** {what}{last}. "
+            f"Looks like you've moved up to {h['to']}. Reply **new exercise** to start tracking "
+            f"**{h['suggest']}**, or {keep} {h['exercise']}.")
+    return "\n\n" + "\n\n".join(parts)
 
 
 def build_rows(entries: list[dict], aliases: dict[str, str], ts: str,
@@ -1123,6 +1242,20 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
   the PR is the LEAST assistance. EVERY assisted set must carry a weight: no assistance ("0 assist",
   "no assist", "unassisted on the assisted machine") → "weight": 0 — never omit it.
   If the user didn't say how much assistance, ask before logging.
+- STAGE CHANGES (assisted → bodyweight → weighted) are NEW exercises: "Assisted Dip" → "Dip" → "Weighted Dip".
+  Check the exercise's history above (assisted tag, bodyweight tag, its last weight) against what the user just did:
+    • an Assisted exercise logged with reps only, no assistance mentioned → they may have done it off the machine;
+    • an Assisted exercise logged with ADDED weight (a belt/dumbbell, a positive number) → weighted;
+    • a bodyweight exercise logged with added weight → weighted.
+  Then do NOT log. Congratulate the progression briefly, then ask one question, naming the new exercise:
+  "Start tracking these as a new exercise, Dip? Or keep them under Assisted Dip (with 0 assist)?"
+  The server holds such sets back and asks the same thing, so a JSON block here only gets them held.
+  On the answer:
+    • new exercise → log under the new name, "raw" = the user's phrase WITHOUT "assisted" (e.g. "dips"), and
+      say "New exercise: Dip". Never remap — the old exercise's history stays where it is.
+    • keep → log under the existing exercise with "keep_exercise": true on the entry (an assisted set with no
+      assistance gets "weight": 0).
+  Going DOWN a stage (a weighted lift with reps only, more assistance) is not a new exercise — the normal rules apply.
 - Real-time only: everything is logged as happening now.
 
 #### Exercise names
@@ -1181,6 +1314,7 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
 ```
 - workout_action: "log" | "replace_last" | "delete_last" | "remap".
 - Optional per-entry "remap": true — ONLY for a permanent remap the user explicitly asked for (see Exercise names).
+- Optional per-entry "keep_exercise": true — ONLY after the user chose "keep" for a stage change (see STAGE CHANGES).
 - One entry per exercise in the message. "raw" = the user's exercise phrase without the numbers.
 - sets: list of {{"weight"?, "reps"?, "duration_sec"?, "count"?}}. Use count for repeated identical sets;
   list differing sets separately: [{{"weight":100,"reps":8}}, {{"weight":110,"reps":6}}].

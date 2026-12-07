@@ -970,12 +970,21 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
             entries, skipped = workouts.split_repeats(entries, session_rows, aliases, user_text)
             if skipped:
                 log.warning("chat: dropped repeated workout sets already saved: %s", skipped)
+        # Stage changes (assisted -> bodyweight -> weighted) are held back and the
+        # user is asked whether it's a new exercise.
+        held = []
+        if action == "log":
+            entries, held = workouts.stage_changes(entries, rows, aliases)
+            if held:
+                log.info("chat: held workout sets pending new-exercise answer: %s",
+                         [h["exercise"] for h in held])
 
         sheet_rows, summary = workouts.build_rows(entries, aliases, ts, session, entry_id)
         if not sheet_rows:
-            if skipped or remapped:   # nothing new to write, but not a failure
+            if skipped or remapped or held:   # nothing new to write, but not a failure
                 _invalidate(f"workout_values_{user_id}")
-                return {"action": action, "entries": [], "remapped": remapped, "skipped": skipped}
+                return {"action": action, "entries": [], "remapped": remapped, "skipped": skipped,
+                        "held": held}
             return None
         ws.append_rows(sheet_rows)
 
@@ -985,7 +994,8 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
             aws.append_rows(new_aliases)
             _invalidate(f"exercise_aliases_{user_id}")
         _invalidate(f"workout_values_{user_id}")
-        return {"action": action, "entries": summary, "remapped": remapped, "skipped": skipped}
+        return {"action": action, "entries": summary, "remapped": remapped, "skipped": skipped,
+                "held": held}
     except Exception as e:
         log.error("_apply_workout_directive failed: %s", e)
         return None
@@ -2099,6 +2109,10 @@ async def chat(
                 names = ", ".join(workout_result["skipped"])
                 notice = (f"\n\nℹ️ **Already logged** — skipped repeated sets for {names}. "
                           "If you did them again, send the numbers.")
+                full_response += notice
+                yield f"data: {json.dumps({'token': notice})}\n\n"
+            if workout_result and workout_result.get("held"):
+                notice = workouts.stage_notice(workout_result["held"])
                 full_response += notice
                 yield f"data: {json.dumps({'token': notice})}\n\n"
         if workout_error:

@@ -768,7 +768,9 @@ def test_directive_assisted_set_needs_weight():
     ok = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
                                    '"raw": "assisted dip", "sets": [{"weight": 0, "reps": 10, "count": 2}]}]}\n```')
     assert ok["entries"][0]["sets"] == [(0.0, 10, None)] * 2
-    bad = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
+    # A correction can't ask, so a weightless assisted set is an error there;
+    # a "log" is held back by stage_changes() instead (tested below).
+    bad = w.parse_workout_directive('```json\n{"workout_action": "replace_last", "entries": [{"exercise": "Assisted Dip", '
                                     '"raw": "assisted dip", "sets": [{"reps": 10, "count": 2}]}]}\n```')
     assert "assistance" in bad["error"]
 
@@ -778,3 +780,91 @@ def test_repeat_guard_treats_zero_and_blank_alike_for_bodyweight():
     entries = [{"exercise": "Push-up", "raw": "pushups", "sets": [(0.0, 20, None)]}]
     kept, skipped = w.split_repeats(entries, saved, {}, "end workout")
     assert kept == [] and skipped == ["Push-up"]
+
+
+# ---------------------------------------------------------------------------
+# Stage changes: assisted -> bodyweight -> weighted suggests a new exercise
+# ---------------------------------------------------------------------------
+
+def _entry(exercise, raw, sets, keep=False):
+    return {"exercise": exercise, "raw": raw, "sets": sets, "remap": False, "keep": keep}
+
+
+def _stage_rows():
+    return w.parse_rows(sheet([
+        (ts(9), "S-1", "E-1", "Assisted Dip", "assisted dip", -5, 6, "", 1),
+        (ts(2), "S-2", "E-2", "Assisted Dip", "assisted dip", 0, 10, "", 2),
+        (ts(3), "S-3", "E-3", "Hanging Leg Raise", "hanging leg raise", "", 12, "", 3),
+        (ts(3), "S-3", "E-4", "Lat Pulldown", "lat pulldown", 100, 8, "", 3),
+    ]))
+
+
+def test_stage_names():
+    assert w.base_name("Assisted Dip") == "Dip"
+    assert w.stage_name("Assisted Pull-up", "bodyweight") == "Pull-up"
+    assert w.stage_name("Assisted Dip", "weighted") == "Weighted Dip"
+    assert w.stage_name("Hanging Leg Raise", "weighted") == "Weighted Hanging Leg Raise"
+
+
+def test_assisted_reps_only_is_held_and_suggests_bodyweight():
+    al = {"assisted dip": "Assisted Dip"}
+    kept, held = w.stage_changes([_entry("Assisted Dip", "assisted dip", [(None, 10, None)] * 2)],
+                                 _stage_rows(), al)
+    assert kept == []
+    h = held[0]
+    assert (h["exercise"], h["from"], h["to"], h["suggest"]) == ("Assisted Dip", "assisted", "bodyweight", "Dip")
+    assert h["last"].startswith("no assist × 10")
+    note = w.stage_notice(held)
+    assert "**Dip**" in note and "0 if none" in note
+
+
+def test_assisted_zero_or_negative_is_saved():
+    al = {"assisted dip": "Assisted Dip"}
+    for wt in (0.0, -10.0):
+        kept, held = w.stage_changes([_entry("Assisted Dip", "assisted dip", [(wt, 8, None)])], _stage_rows(), al)
+        assert held == [] and len(kept) == 1
+
+
+def test_assisted_positive_weight_suggests_weighted():
+    al = {"assisted dip": "Assisted Dip"}
+    _, held = w.stage_changes([_entry("Assisted Dip", "assisted dip", [(10.0, 8, None)])], _stage_rows(), al)
+    assert held[0]["to"] == "weighted" and held[0]["suggest"] == "Weighted Dip"
+    assert "say **keep**" in w.stage_notice(held)
+
+
+def test_bodyweight_with_added_weight_suggests_weighted():
+    _, held = w.stage_changes([_entry("Hanging Leg Raise", "hanging leg raise", [(5.0, 10, None)])],
+                              _stage_rows(), {})
+    assert held[0]["from"] == "bodyweight" and held[0]["suggest"] == "Weighted Hanging Leg Raise"
+
+
+def test_no_stage_change_for_normal_or_new_or_kept():
+    rows, al = _stage_rows(), {"assisted dip": "Assisted Dip"}
+    entries = [
+        _entry("Lat Pulldown", "lat pulldown", [(110.0, 8, None)]),             # weighted stays weighted
+        _entry("Lat Pulldown", "lat pulldown", [(None, 8, None)]),              # going down never asks
+        _entry("Face Pull", "face pull", [(40.0, 12, None)]),                   # new exercise
+        _entry("Hanging Leg Raise", "hanging leg raise", [(None, 15, None)]),   # bodyweight stays
+        _entry("Assisted Dip", "assisted dip", [(None, 10, None)], keep=True),  # user said keep
+    ]
+    kept, held = w.stage_changes(entries, rows, al)
+    assert held == [] and len(kept) == 5
+
+
+def test_kept_weightless_assisted_set_is_written_as_zero():
+    rows, _ = w.build_rows([_entry("Assisted Dip", "assisted dip", [(None, 10, None)], keep=True)],
+                           {}, "2026-12-07 07:39:18", "S-1", "E-1")
+    assert rows[0][5] == 0
+
+
+def test_graduated_exercise_logs_under_new_name():
+    # After "new exercise": raw "dips" isn't an Assisted Dip alias, so it lands on Dip
+    al = {"assisted dip": "Assisted Dip"}
+    kept, held = w.stage_changes([_entry("Dip", "dips", [(None, 10, None)])], _stage_rows(), al)
+    assert held == [] and w.resolve_canonical("dips", "Dip", al) == "Dip"
+
+
+def test_directive_carries_keep_flag():
+    d = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
+                                  '"raw": "assisted dip", "keep_exercise": true, "sets": [{"reps": 10}]}]}\n```')
+    assert d["entries"][0]["keep"] is True

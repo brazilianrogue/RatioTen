@@ -729,3 +729,51 @@ def test_one_off_variant_via_specific_raw(env):
         {"exercise": "Close-Grip Pulldown", "raw": "close grip pulldown", "sets": [{"weight": 80, "reps": 10}]}]}))
     assert sh.tabs[WS_WORKOUT_LOGS].rows[-1][3] == "Close-Grip Pulldown"
     assert aliases_of(sh)["pulldown"] == "Lat Pulldown"
+
+
+# ---------------------------------------------------------------------------
+# Stage changes: assisted -> bodyweight -> weighted asks about a new exercise
+# ---------------------------------------------------------------------------
+
+def _dips(sets, exercise="Assisted Dip", raw="assisted dips", **extra):
+    return {"workout_action": "log", "entries": [{"exercise": exercise, "raw": raw, "sets": sets, **extra}]}
+
+
+def test_reps_only_on_assisted_is_held_with_new_exercise_question(env):
+    sh, state, client = env
+    chat(client, state, "assisted dips 5 x 8", "ok" + directive(_dips([{"weight": -5, "reps": 8}])))
+    done = chat(client, state, "dips 10, 7", "Nice!" + directive(_dips([{"reps": 10}, {"reps": 7}])))
+    rows = sh.tabs[WS_WORKOUT_LOGS].rows[1:]
+    assert [r[5] for r in rows] == [-5]              # nothing new saved
+    stored = "".join(server._read_persistent_chat("ed")[-1]["content"])
+    assert "New exercise?" in stored and "**Dip**" in stored and "5 lb assist × 8" in stored
+    assert "Workout not saved" not in stored
+
+
+def test_new_exercise_answer_logs_under_graduated_name(env):
+    sh, state, client = env
+    chat(client, state, "assisted dips 5 x 8", "ok" + directive(_dips([{"weight": -5, "reps": 8}])))
+    chat(client, state, "new exercise", "New exercise: Dip" + directive(_dips([{"reps": 10}], "Dip", "dips")))
+    rows = sh.tabs[WS_WORKOUT_LOGS].rows[1:]
+    assert rows[-1][3:7] == ["Dip", "dips", "", 10]
+
+
+def test_keep_answer_logs_zero_assist(env):
+    sh, state, client = env
+    chat(client, state, "assisted dips 5 x 8", "ok" + directive(_dips([{"weight": -5, "reps": 8}])))
+    chat(client, state, "keep", "Logged" + directive(_dips([{"reps": 10}], keep_exercise=True)))
+    rows = sh.tabs[WS_WORKOUT_LOGS].rows[1:]
+    assert rows[-1][3:7] == ["Assisted Dip", "assisted dips", 0, 10]
+
+
+def test_added_weight_on_bodyweight_is_held_other_entries_still_log(env):
+    sh, state, client = env
+    lr = {"exercise": "Hanging Leg Raise", "raw": "hanging leg raises"}
+    chat(client, state, "hanging leg raises 12", "ok" + directive(
+        {"workout_action": "log", "entries": [{**lr, "sets": [{"reps": 12}]}]}))
+    chat(client, state, "hanging leg raises 10 with 5 lb, lat pulldowns 100x8x3", "ok" + directive(
+        {"workout_action": "log", "entries": [{**lr, "sets": [{"weight": 5, "reps": 10}]},
+                                              *LOG_PULLDOWN["entries"]]}))
+    names = [r[3] for r in sh.tabs[WS_WORKOUT_LOGS].rows[1:]]
+    assert names == ["Hanging Leg Raise", "Lat Pulldown"]
+    assert "Weighted Hanging Leg Raise" in "".join(server._read_persistent_chat("ed")[-1]["content"])
