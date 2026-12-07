@@ -73,14 +73,28 @@ def _int(val) -> Optional[int]:
 
 def _weight(val) -> Optional[float]:
     """Weight in lb.  NEGATIVE = machine assistance (assisted dip 50 → -50), so
-    "bigger is better" holds for every stat: -45 beats -50.  Zero/blank → None."""
-    if val is None or val == "":
+    "bigger is better" holds for every stat: -45 beats -50.  Blank → None.
+
+    An explicit 0 stays 0.0: on an assisted machine it means "no assistance",
+    a real value.  0.0 is falsy, so bodyweight code paths treat it like None;
+    code that must tell the two apart checks `is not None`."""
+    if val is None or (isinstance(val, str) and val.strip() == ""):
         return None
     try:
-        f = float(val)
+        return float(val)
     except (TypeError, ValueError):
         return None
-    return f if f != 0 else None
+
+
+def is_assisted_name(name: str) -> bool:
+    """Assisted machines are their own exercises, always named "Assisted …"."""
+    return str(name or "").strip().lower().startswith("assisted")
+
+
+def _assisted(rows: list[dict]) -> bool:
+    """Every recorded weight is assistance (negative) or none (0)."""
+    ws = [r["weight"] for r in rows if r["weight"] is not None]
+    return bool(ws) and all(w <= 0 for w in ws)
 
 
 class IncompleteSetError(ValueError):
@@ -226,11 +240,12 @@ def _fmt_dur(sec: int) -> str:
 def fmt_set(row: dict) -> str:
     """Compact set notation: 100×8 ×3 | 20 reps ×4 | 40s | 25 lb × 30s."""
     parts = []
-    if row.get("weight") and row.get("reps"):
+    has_w = row.get("weight") is not None
+    if has_w and row.get("reps"):
         body = f"{_fmt_num(row['weight'])}×{row['reps']}"
     elif row.get("reps"):
         body = f"{row['reps']} reps"
-    elif row.get("weight") and row.get("duration"):
+    elif has_w and row.get("duration"):
         body = f"{_fmt_num(row['weight'])} lb × {_fmt_dur(row['duration'])}"
     else:
         body = _fmt_dur(row.get("duration") or 0)
@@ -241,7 +256,7 @@ def fmt_set(row: dict) -> str:
 
 
 def exercise_kind(rows: list[dict]) -> str:
-    if any(r["weight"] for r in rows):
+    if any(r["weight"] is not None for r in rows):
         return "weighted"
     if any(r["duration"] for r in rows):
         return "timed"
@@ -257,9 +272,8 @@ def _top_key(kind: str):
 
 
 def _fmt_top(row: dict, kind: str) -> str:
-    # A "weighted" exercise can still have an unweighted top set, e.g. an
-    # assisted lift (negative weights) where one set was done unassisted.
-    if kind == "weighted" and row["weight"]:
+    # A "weighted" exercise can still have a set logged with no weight at all.
+    if kind == "weighted" and row["weight"] is not None:
         if row["reps"]:
             return f"{_fmt_num(row['weight'])}×{row['reps']}"
         return f"{_fmt_num(row['weight'])} lb × {_fmt_dur(row['duration'] or 0)}"
@@ -317,7 +331,7 @@ def exercise_stats(rows: list[dict], aliases: dict[str, str], now: datetime,
 
         working = None
         if kind == "weighted":
-            weights = [t["weight"] for _, t, _ in tops if t["weight"]][-n_sessions:]
+            weights = [t["weight"] for _, t, _ in tops if t["weight"] is not None][-n_sessions:]
             if weights:
                 working = sum(weights) / len(weights)
 
@@ -328,7 +342,7 @@ def exercise_stats(rows: list[dict], aliases: dict[str, str], now: datetime,
 
         stats[name] = {
             "kind": kind,
-            "assisted": kind == "weighted" and all(r["weight"] < 0 for r in ex_rows if r["weight"]),
+            "assisted": kind == "weighted" and _assisted(ex_rows),
             "working": working,
             "pr": _fmt_top(pr_row, kind),
             "pr_date": pr_row["ts"].strftime("%Y-%m-%d"),
@@ -353,8 +367,8 @@ def _sid(row: dict) -> str:
 def _ui_set(row: dict, is_pr: bool) -> dict:
     """One set chip.  `count` renders as a small ×N badge on the chip."""
     w, reps, dur = row["weight"], row["reps"], row["duration"]
-    if w and w < 0:
-        label = f"{_fmt_num(abs(w))} assist" + (f" ×{reps}" if reps else f" · {_fmt_dur(dur or 0)}")
+    if w is not None and w <= 0:
+        label = ("no assist" if w == 0 else f"{_fmt_num(abs(w))} assist") + (f" ×{reps}" if reps else f" · {_fmt_dur(dur or 0)}")
     elif w and reps:
         label = f"{_fmt_num(w)}×{reps}"
     elif w:
@@ -381,7 +395,7 @@ def _delta(top: dict, last: Optional[dict], kind: str) -> dict:
     if kind == "weighted":
         dw = (top["weight"] or 0) - (last["weight"] or 0)
         if dw:
-            assisted = (top["weight"] or 0) < 0 and (last["weight"] or 0) < 0
+            assisted = _assisted([top, last])
             # Assistance shrinking (dw > 0) reads as "▼ N lb assist" but is an improvement.
             arrow = ("▼" if dw > 0 else "▲") if assisted else ("▲" if dw > 0 else "▼")
             return {"text": f"{arrow} {_signed(dw, ' lb assist' if assisted else ' lb')}",
@@ -437,7 +451,7 @@ def session_summary(rows: list[dict], aliases: dict[str, str], now: datetime,
         exercises.append({
             "name": name,
             "kind": kind,
-            "assisted": kind == "weighted" and all(r["weight"] < 0 for r in by_ex[name] if r["weight"]),
+            "assisted": kind == "weighted" and _assisted(by_ex[name]),
             "pr": is_pr,
             "delta": _delta(top, priors[-1] if priors else None, kind),
             "sets": [_ui_set(r, is_pr and r is top) for r in cur],
@@ -523,11 +537,11 @@ def _exercise_sessions(ex_rows: list[dict], kind: str) -> list[dict]:
 
 def _ex_common(name: str, ex_rows: list[dict], n_sessions: int = WORKING_WEIGHT_SESSIONS) -> dict:
     kind = exercise_kind(ex_rows)
-    assisted = kind == "weighted" and all(r["weight"] < 0 for r in ex_rows if r["weight"])
+    assisted = kind == "weighted" and _assisted(ex_rows)
     sessions = _exercise_sessions(ex_rows, kind)
     working = None
     if kind == "weighted":
-        ws = [s["top"]["weight"] for s in sessions if s["top"]["weight"]][-n_sessions:]
+        ws = [s["top"]["weight"] for s in sessions if s["top"]["weight"] is not None][-n_sessions:]
         working = sum(ws) / len(ws) if ws else None
     key = _top_key(kind)
     best = max(sessions, key=lambda s: key(s["top"]))
@@ -944,6 +958,8 @@ def parse_workout_directive(raw: str) -> Optional[dict]:
                 return {"error": "a set was missing its reps (or time)"}
             if not exp:
                 continue
+            if is_assisted_name(exercise) and any(w is None for w, _, _ in exp):
+                return {"error": "an assisted set was missing its assistance weight (use 0 for none)"}
             entries.append({
                 "exercise": exercise,
                 "raw": raw_phrase,
@@ -1002,19 +1018,27 @@ def split_repeats(entries: list[dict], session_rows: list[dict], aliases: dict[s
     typed = _message_numbers(text)
     have: dict[str, set] = {}
     for r in session_rows:
-        have.setdefault(resolve_exercise(r, aliases), set()).add((r["weight"], r["reps"], r["duration"]))
+        have.setdefault(resolve_exercise(r, aliases), set()).add((r["weight"] or None, r["reps"], r["duration"]))
 
     kept, skipped = [], []
     for e in entries:
         canon = resolve_canonical(e["raw"], e["exercise"], aliases)
         existing = have.get(canon, set())
         fresh = [s for s in e["sets"]
-                 if s not in existing or all(n in typed for n in _set_numbers(*s))]
+                 if (s[0] or None, *s[1:]) not in existing or all(n in typed for n in _set_numbers(*s))]
         if len(fresh) < len(e["sets"]) and canon not in skipped:
             skipped.append(canon)
         if fresh:
             kept.append({**e, "sets": fresh})
     return kept, skipped
+
+
+def _weight_cell(weight: Optional[float], canon: str):
+    """Sheet value for a weight.  0 is written as 0 on an assisted machine (no
+    assistance is a real value); elsewhere a zero/absent weight stays blank."""
+    if weight is None or (weight == 0 and not is_assisted_name(canon)):
+        return ""
+    return int(weight) if float(weight).is_integer() else weight
 
 
 def build_rows(entries: list[dict], aliases: dict[str, str], ts: str,
@@ -1030,7 +1054,7 @@ def build_rows(entries: list[dict], aliases: dict[str, str], ts: str,
         for weight, reps, duration, count in collapse_sets(e["sets"]):
             sheet_rows.append([
                 ts, session, entry_id, canon, e["raw"],
-                (int(weight) if float(weight).is_integer() else weight) if weight else "",
+                _weight_cell(weight, canon),
                 reps or "", duration or "", count,
             ])
         summary.append({"exercise": canon, "raw": e["raw"], "sets": len(e["sets"])})
@@ -1096,7 +1120,9 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
 - ASSISTED machines (assisted dip, assisted pull-up): weight = NEGATIVE assistance — "50 lb assist" → "weight": -50.
   The canonical name starts with "Assisted" (Assisted Dip, Assisted Pull-up) — a separate exercise from the
   unassisted one. In replies always say "50 lb assist", never "-50". Less assistance (closer to 0) = progress;
-  the PR is the LEAST assistance.
+  the PR is the LEAST assistance. EVERY assisted set must carry a weight: no assistance ("0 assist",
+  "no assist", "unassisted on the assisted machine") → "weight": 0 — never omit it.
+  If the user didn't say how much assistance, ask before logging.
 - Real-time only: everything is logged as happening now.
 
 #### Exercise names

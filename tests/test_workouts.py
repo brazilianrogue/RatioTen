@@ -47,7 +47,7 @@ def test_expand_sets_count_and_validation():
         (100.0, 8, None), (100.0, 8, None), (100.0, 8, None),
         (None, None, 40),
         (50.0, 10, None),  # reps win over duration
-        (None, 12, None),  # zero weight = bodyweight
+        (0.0, 12, None),   # explicit 0 kept (0 assist); written blank unless assisted
     ]
 
 
@@ -724,3 +724,57 @@ def test_remap_pairs_only_for_flagged_changes():
     ]
     aliases = {"cable pulldown": "Lat Pulldown", "lat pulldowns": "Lat Pulldown"}
     assert w.remap_pairs(entries, aliases) == {"cable pulldown": "Cable Pulldown"}
+
+
+# ---------------------------------------------------------------------------
+# Zero assistance (assisted machine, no assist) is a real weight
+# ---------------------------------------------------------------------------
+
+def _dip_history():
+    return w.parse_rows(sheet([
+        (ts(5), "S-1", "E-1", "Assisted Dip", "assisted dip", -5, 8, "", 2),
+        (ts(1), "S-2", "E-2", "Assisted Dip", "assisted dip", 0, 10, "", 2),
+        (ts(1), "S-2", "E-2", "Assisted Dip", "assisted dip", 0, 7, "", 1),
+    ]))
+
+
+def test_zero_assist_reads_as_zero_not_blank():
+    rows = _dip_history()
+    assert rows[1]["weight"] == 0.0 and rows[1]["weight"] is not None
+    st = w.exercise_stats(rows, {}, NOW)["Assisted Dip"]
+    assert st["kind"] == "weighted" and st["assisted"] is True
+    assert st["pr"] == "0×10"                  # no assistance beats 5 lb assist
+    assert st["working"] == pytest.approx(-2.5)
+    assert st["last_sets"] == "0×10 ×2, 0×7"
+    w.build_snapshot(rows, {}, NOW)
+
+
+def test_zero_assist_ui_label_and_delta():
+    rows = _dip_history()
+    assert w._ui_set(rows[1], False)["label"] == "no assist ×10"
+    d = w._delta(rows[1], rows[0], "weighted")
+    assert d == {"text": "▼ 5 lb assist", "tone": "ok"}
+
+
+def test_build_rows_writes_zero_only_for_assisted():
+    entries = [{"exercise": "Assisted Dip", "raw": "assisted dip", "sets": [(0.0, 10, None)]},
+               {"exercise": "Push-up", "raw": "pushups", "sets": [(0.0, 20, None)]}]
+    rows, _ = w.build_rows(entries, {}, "2026-12-07 07:39:18", "S-1", "E-1")
+    assert rows[0][5] == 0
+    assert rows[1][5] == ""
+
+
+def test_directive_assisted_set_needs_weight():
+    ok = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
+                                   '"raw": "assisted dip", "sets": [{"weight": 0, "reps": 10, "count": 2}]}]}\n```')
+    assert ok["entries"][0]["sets"] == [(0.0, 10, None)] * 2
+    bad = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
+                                    '"raw": "assisted dip", "sets": [{"reps": 10, "count": 2}]}]}\n```')
+    assert "assistance" in bad["error"]
+
+
+def test_repeat_guard_treats_zero_and_blank_alike_for_bodyweight():
+    saved = w.parse_rows(sheet([(ts(0, hour=17), "S-1", "E-1", "Push-up", "pushups", "", 20, "", 1)]))
+    entries = [{"exercise": "Push-up", "raw": "pushups", "sets": [(0.0, 20, None)]}]
+    kept, skipped = w.split_repeats(entries, saved, {}, "end workout")
+    assert kept == [] and skipped == ["Push-up"]
