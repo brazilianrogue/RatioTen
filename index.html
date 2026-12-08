@@ -130,6 +130,18 @@ body[data-mode="bulk"] {
 .delta-red   { background: rgba(220,53,69,0.15);  color: var(--red); }
 .delta-ok    { background: rgba(0,201,122,0.15);  color: var(--green); }
 .delta-amber { background: rgba(255,183,0,0.15);  color: #FFB700; }
+/* Four-tile row (deficit tile enabled): tighten so values/deltas fit on a phone */
+.cards-row.four { gap: 6px; }
+.cards-row.four .card { padding: 9px 8px; }
+.cards-row.four .card-label { font-size: 0.6rem; letter-spacing: .3px; }
+.cards-row.four .card-value { font-size: 0.98rem; }
+.cards-row.four .card-delta { font-size: 0.6rem; padding: 2px 4px; white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+#m-def-card { cursor: pointer; }
+.def-row { display:flex; justify-content:space-between; gap:12px; font-size:0.85rem; padding:6px 0; border-bottom:1px solid rgba(255,255,255,0.05); }
+.def-row small { display:block; font-size:0.7rem; color:var(--muted); margin-top:1px; }
+.def-row b { font-variant-numeric: tabular-nums; white-space:nowrap; }
+.def-row.total { border-bottom:none; font-weight:700; padding-top:10px; }
+.adv-check { width:20px; height:20px; accent-color: var(--accent); cursor:pointer; }
 
 /* ── Status banner ────────────────────────────────────────────────────── */
 #status-banner {
@@ -866,6 +878,11 @@ canvas.chart { width:100% !important; margin-bottom:16px; }
         <div class="card-value" id="m-dens">—</div>
         <div class="card-delta" id="m-dens-delta"></div>
       </div>
+      <div class="card" id="m-def-card" style="display:none" onclick="openDeficitSheet()">
+        <div class="card-label" id="m-def-label">Deficit</div>
+        <div class="card-value" id="m-def">—</div>
+        <div class="card-delta" id="m-def-delta"></div>
+      </div>
     </div>
 
     <div id="timeline-wrap"></div>
@@ -1103,6 +1120,10 @@ canvas.chart { width:100% !important; margin-bottom:16px; }
         <div class="adv-row">
           <span class="lbl">Profile</span>
           <button class="adv-btn" id="switch-profile-btn" onclick="switchUser()">Switch Profile</button>
+        </div>
+        <div class="adv-row">
+          <label class="lbl" for="show-deficit-toggle">Show Calorie Deficit Tile</label>
+          <input type="checkbox" class="adv-check" id="show-deficit-toggle" onchange="setShowDeficit(this.checked)">
         </div>
         <div class="adv-row">
           <span class="lbl">Clear Chat History</span>
@@ -1384,6 +1405,7 @@ async function loadDashboard() {
       fetch(`/api/workouts/today?user_id=${uid}`).then(r => r.ok ? r.json() : null).catch(() => null),
     ]);
     state.workoutSession = wk ? wk.session : null;
+    state.workoutBurn    = wk ? (wk.burn || null) : null;
     state.workoutMarkers = wk ? (wk.markers || []) : [];
     renderSessionCard();
 
@@ -1475,6 +1497,9 @@ async function loadDashboard() {
     const protEl   = document.getElementById('m-prot-delta');
     protEl.textContent  = protLeft >= 0 ? `${fmt(protLeft)}g needed` : `${fmt(-protLeft)}g over floor`;
     protEl.className    = 'card-delta ' + (protLeft <= 0 ? 'delta-ok' : 'delta-green');
+
+    state.dash = dash;
+    renderDeficitCard();
 
     // Timeline
     renderTimeline(tl.logs, tl.window, dash);
@@ -2697,6 +2722,88 @@ function toggleMode() {
   openProfileModal(newMode);
 }
 
+// ── Today's calorie deficit (optional 4th home tile) ──────────────────────
+// Off by default; stored per profile so enabling it for Ed never shows it for Ali.
+const NEAT_FACTOR = 1.3;   // BMR x 1.3 = everyday movement + digestion, excluding logged workouts
+const KCAL_PER_LB = 3500;
+function showDeficitKey() { return 'rt_show_deficit_' + getUserId(); }
+function showDeficitEnabled() { return localStorage.getItem(showDeficitKey()) === '1'; }
+function setShowDeficit(on) {
+  localStorage.setItem(showDeficitKey(), on ? '1' : '0');
+  renderDeficitCard();
+}
+
+function calcTodayDeficit() {
+  const profile = loadBioProfile();
+  if (!profile || !profile.heightFt || !profile.age || !state.dash) return null;
+  const hist = state.dash.weight_history || [];
+  const latest = hist.length ? hist[hist.length - 1] : null;
+  const weightLbs = latest ? latest.weight : profile.weightLbs;
+  if (!weightLbs) return null;
+  const kg = weightLbs / 2.20462;
+  const cm = (profile.heightFt * 12 + (profile.heightIn || 0)) * 2.54;
+  const bmr = 10 * kg + 6.25 * cm - 5 * profile.age + (profile.sex === 'female' ? -161 : 5);
+  const neat = bmr * (NEAT_FACTOR - 1);
+  const burn = state.workoutBurn ? state.workoutBurn.kcal : 0;
+  const eaten = state.dash.cals || 0;
+  const deficit = Math.round(bmr + neat + burn - eaten);
+  return {
+    bmr: Math.round(bmr), neat: Math.round(neat), burn, eaten, deficit,
+    sessions: state.workoutBurn ? state.workoutBurn.sessions : 0,
+    weightLbs, weightDate: latest ? latest.date : null, profile,
+  };
+}
+
+function renderDeficitCard() {
+  const toggle = document.getElementById('show-deficit-toggle');
+  const on = showDeficitEnabled();
+  if (toggle) toggle.checked = on;
+  document.getElementById('metric-cards').classList.toggle('four', on);
+  const card = document.getElementById('m-def-card');
+  card.style.display = on ? '' : 'none';
+  if (!on) return;
+  const lbl = document.getElementById('m-def-label');
+  const val = document.getElementById('m-def');
+  const dl  = document.getElementById('m-def-delta');
+  const d = calcTodayDeficit();
+  if (!d) {
+    lbl.textContent = 'Deficit';
+    val.textContent = '—';
+    dl.textContent  = state.dash ? 'Set profile' : '';
+    dl.className    = 'card-delta' + (state.dash ? ' delta-amber' : '');
+    return;
+  }
+  const isDeficit = d.deficit >= 0;
+  const bulk = state.mode === 'bulk';
+  lbl.textContent = isDeficit ? 'Deficit' : 'Surplus';
+  val.textContent = fmt(Math.abs(d.deficit));
+  dl.textContent  = `≈${(Math.abs(d.deficit) / KCAL_PER_LB).toFixed(2)} lb`;
+  const good = bulk ? !isDeficit : isDeficit;
+  dl.className = 'card-delta ' + (good ? 'delta-ok' : bulk ? 'delta-amber' : 'delta-red');
+}
+
+function openDeficitSheet() {
+  const d = calcTodayDeficit();
+  if (!d) { openProfileModal(null); return; }
+  const p = d.profile;
+  const row = (name, sub, v) =>
+    `<div class="def-row"><span>${name}${sub ? `<small>${sub}</small>` : ''}</span><b>${v}</b></div>`;
+  const wSrc = d.weightDate ? `latest weigh-in ${d.weightDate}` : 'profile weight';
+  const isDeficit = d.deficit >= 0;
+  document.getElementById('driver-sheet-title').textContent = `Today's Calorie ${isDeficit ? 'Deficit' : 'Surplus'}`;
+  document.getElementById('driver-sheet-desc').textContent =
+    'Projected for the full day: calories your body burns today minus what you have eaten so far. Updates as you log meals and workouts.';
+  document.getElementById('driver-sheet-thresholds').innerHTML =
+    row('Resting burn (BMR)', `Mifflin-St Jeor · ${parseFloat(d.weightLbs).toFixed(1)} lb (${wSrc}) · ${p.heightFt}'${p.heightIn || 0}" · ${p.age} · ${p.sex || 'male'}`, `${fmt(d.bmr)} kcal`) +
+    row('Daily movement', `Everyday activity & digestion (BMR × ${NEAT_FACTOR})`, `+${fmt(d.neat)} kcal`) +
+    row('Workouts', d.sessions ? `${d.sessions} session${d.sessions > 1 ? 's' : ''} today · active kcal estimate` : 'No training logged today', `+${fmt(d.burn)} kcal`) +
+    row('Eaten', '', `−${fmt(d.eaten)} kcal`) +
+    `<div class="def-row total"><span>${isDeficit ? 'Deficit' : 'Surplus'}<small>≈${(Math.abs(d.deficit) / KCAL_PER_LB).toFixed(2)} lb of body weight</small></span><b>${fmt(Math.abs(d.deficit))} kcal</b></div>`;
+  document.getElementById('driver-sheet-backdrop').classList.add('open');
+  document.getElementById('driver-sheet').classList.add('open');
+  document.body.style.overflow = 'hidden';
+}
+
 // ── Bio Profile (localStorage) ─────────────────────────────────────────────
 const BIO_PROFILE_KEY = 'rt_bio_profile';
 let _pendingMode = null;   // mode awaiting confirmation; null = standalone (Help Me Decide)
@@ -2819,6 +2926,7 @@ function saveProfileFromModal() {
   errEl.style.display = 'none';
   const profile = { sex: _profileSex, heightFt: ft, heightIn, age, weightLbs };
   saveBioProfile(profile);
+  renderDeficitCard();
   try {
     showTargetsConfirm(profile, _pendingMode ?? state.mode);
   } catch(e) {
@@ -3366,6 +3474,7 @@ function showMsg(id, msg, color) {
   // Resolve user identity before any data fetches
   getUserId();
   updateSwitchProfileLabel();
+  renderDeficitCard();
   // Show input bar for log view
   document.getElementById('input-bar').classList.add('visible');
   // Load dashboard data

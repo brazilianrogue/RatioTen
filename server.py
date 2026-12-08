@@ -1745,7 +1745,10 @@ async def workouts_today(user_id: str = Query(DEFAULT_USER)):
     markers = [{"pos_pct": _window_pct(day_sched, m["ts"]), "title": m["title"],
                 "time": m["ts"].strftime("%H:%M")}
                for m in workouts.session_markers(rows, aliases, now)]
-    return {"session": workouts.session_summary(rows, aliases, now), "markers": markers}
+    weights = _cached(f"weight_history_{uid}", 3600, lambda: _read_weight_history(uid), empty_ttl=30)
+    lb = weights[-1]["weight"] if weights else None
+    return {"session": workouts.session_summary(rows, aliases, now), "markers": markers,
+            "burn": workouts.todays_burn(rows, aliases, now, lb)}
 
 
 def _workout_rows_and_aliases(uid: str):

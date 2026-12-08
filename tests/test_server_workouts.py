@@ -302,7 +302,7 @@ def test_workouts_today_empty(env):
     sh, state, client = env
     r = client.get("/api/workouts/today", params={"user_id": "ed"})
     assert r.status_code == 200
-    assert r.json() == {"session": None, "markers": []}
+    assert r.json() == {"session": None, "markers": [], "burn": None}
 
 
 def test_workouts_today_after_logging(env):
@@ -317,6 +317,7 @@ def test_workouts_today_after_logging(env):
     assert len(data["markers"]) == 1
     assert data["markers"][0]["title"] == "Training: Lat Pulldown"
     assert 0 <= data["markers"][0]["pos_pct"] <= 100
+    assert data["burn"]["sessions"] == 1 and data["burn"]["kcal"] > 0
 
 
 def test_workouts_today_refreshes_after_new_log(env):

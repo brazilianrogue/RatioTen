@@ -757,6 +757,20 @@ def estimate_calories(session_rows: list[dict], all_rows: list[dict], aliases: d
     }
 
 
+def todays_burn(rows: list[dict], aliases: dict[str, str], now: datetime,
+                bodyweight_lb: Optional[float] = None) -> Optional[dict]:
+    """Active kcal summed over every session with a set today (home-screen deficit tile)."""
+    todays = {_sid(r) for r in rows if r["ts"].date() == now.date()}
+    if not todays:
+        return None
+    total = 0
+    for sid in todays:
+        est = estimate_calories([r for r in rows if _sid(r) == sid], rows, aliases, bodyweight_lb)
+        if est:
+            total += est["kcal"]
+    return {"kcal": total, "sessions": len(todays)}
+
+
 def format_burn(est: dict) -> str:
     """Markdown block appended to the reply when the workout ends."""
     ex, st = est["n_exercises"], est["n_sets"]
