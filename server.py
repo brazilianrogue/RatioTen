@@ -37,6 +37,10 @@ from constants import (
     STABLE_MODEL,
     USER_CONFIGS,
     WS_CHAT_HISTORY,
+    WS_WORKOUT_STARTS,
+    START_HEADERS,
+    SESSION_GAP_HOURS,
+    LIVE_SESSION_MINUTES,
     WS_WEIGHT_LOGS,
     WS_FASTING_SCHEDULE,
     WS_USER_GOALS,
@@ -896,6 +900,88 @@ def _read_exercise_aliases(user_id: str = DEFAULT_USER) -> dict[str, str]:
         return {}
 
 
+def _read_start_values(user_id: str = DEFAULT_USER) -> list[list]:
+    try:
+        ws = _workout_ws(_get_sh(user_id), WS_WORKOUT_STARTS, START_HEADERS, create=False)
+        return ws.get_all_values() if ws else []
+    except Exception as e:
+        log.error("_read_start_values failed: %s", e)
+        return []
+
+
+def _start_records(uid: str) -> list[dict]:
+    values = _cached(f"workout_starts_{uid}", 600, lambda: _read_start_values(uid), empty_ttl=30)
+    return workouts.parse_starts(values) if values else []
+
+
+def _record_start(sh: gspread.Spreadsheet, start: datetime, source: str, now: datetime,
+                  user_id: str, open_entry: str = ""):
+    ws = _workout_ws(sh, WS_WORKOUT_STARTS, START_HEADERS, create=True)
+    ws.append_row([start.strftime(workouts.TS_FMT), source, now.strftime(workouts.TS_FMT), open_entry])
+    _invalidate(f"workout_starts_{user_id}")
+
+
+def _note_workout_start(text: str, uid: str):
+    """"Workout leg day" / "starting my walk": remember when the workout began,
+    unless one is already under way or already noted."""
+    if not workouts.announces_start(text):
+        return
+    try:
+        rows, _ = _workout_rows_and_aliases(uid)
+        now = datetime.now(EASTERN).replace(tzinfo=None, microsecond=0)
+        live = timedelta(minutes=LIVE_SESSION_MINUTES)
+        if any(now - r["ts"] <= live for r in rows):
+            return
+        if workouts.pending_start(rows, _start_records(uid), now, live):
+            return
+        _record_start(_get_sh(uid), now, "message", now, uid)
+    except Exception as e:
+        log.warning("_note_workout_start failed: %s", e)
+
+
+def _set_workout_start(directive: dict, uid: str) -> tuple[Optional[datetime], str]:
+    """Apply the user's correction.  Returns (new start, "") or (None, reason)."""
+    now = datetime.now(EASTERN).replace(tzinfo=None, microsecond=0)
+    start = workouts.resolve_start_time(directive.get("time"), directive.get("minutes_ago"), now)
+    if not start:
+        return None, "that time is missing or in the future"
+    try:
+        rows, _ = _workout_rows_and_aliases(uid)
+        sess = workouts.latest_session_rows(rows, now)
+        if sess:
+            sid = sess[0]["session"]
+            if start > sess[-1]["ts"]:
+                return None, "that is after your last logged set"
+            if sess[0]["ts"] - start > timedelta(hours=SESSION_GAP_HOURS):
+                return None, f"that is more than {SESSION_GAP_HOURS} hours before your first set"
+            if any(start <= r["ts"] < sess[0]["ts"] for r in rows if r["session"] != sid):
+                return None, "that overlaps your previous workout"
+        elif now - start > timedelta(hours=SESSION_GAP_HOURS):
+            return None, f"that is more than {SESSION_GAP_HOURS} hours ago"
+        _record_start(_get_sh(uid), start, "correction", now, uid)
+        return start, ""
+    except Exception as e:
+        log.error("_set_workout_start failed: %s", e)
+        return None, "it couldn't be written to the sheet"
+
+
+def _finish_open_activity(ws, rows: list[dict], records: list[dict], entry: dict,
+                          aliases: dict[str, str], session: str) -> bool:
+    """A walk logged as "starting" is now reported finished: update that row's
+    time instead of adding a second walk.  Only while nothing else came after it."""
+    open_id = workouts.open_entry_id(records)
+    sess = [r for r in rows if r["session"] == session]
+    if not open_id or not sess or sess[-1]["entry"] != open_id or len(entry["sets"]) != 1:
+        return False
+    target, duration = sess[-1], entry["sets"][0][2]
+    canon = workouts.resolve_canonical(entry["raw"], entry["exercise"], aliases)
+    if not duration or workouts.resolve_exercise(target, aliases) != canon:
+        return False
+    ws.update(range_name=f"H{target['row']}", values=[[duration]])
+    target["duration"] = duration
+    return True
+
+
 def _write_alias_remaps(sh: gspread.Spreadsheet, remaps: dict[str, str], today: str, user_id: str):
     """Re-point alias rows in place (every row with that key, so no stale
     duplicate lingers); append a row for keys not yet in the tab."""
@@ -965,6 +1051,32 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
         # "log" block on "end workout" / "track separately" duplicated a whole
         # session once).  Drop repeats the user's message doesn't actually state.
         entries, skipped = directive["entries"], []
+        records = workouts.parse_starts(_read_start_values(user_id))
+        naive_now = now.replace(microsecond=0)
+        # "20 min walk" reported as done means it began at least 20 min ago;
+        # "starting 20 min walk" says nothing about an earlier start.
+        starting = [e for e in entries
+                    if action == "log" and any(d for _, _, d in e["sets"])
+                    and (e.get("starting") or workouts.says_starting(user_text))]
+        finished, pending = [], []
+        for e in entries:
+            seconds = sum(d or 0 for _, _, d in e["sets"])
+            if action != "log" or e in starting or not seconds:
+                pending.append(e)
+                continue
+            implied = naive_now - timedelta(seconds=seconds)
+            current = (workouts.session_starts(rows, records).get(session)
+                       or min((r["ts"] for r in rows if r["session"] == session), default=None)
+                       or workouts.pending_start(rows, records, naive_now))
+            if _finish_open_activity(ws, rows, records, e, aliases, session):
+                finished.append({"exercise": workouts.resolve_canonical(e["raw"], e["exercise"], aliases),
+                                 "raw": e["raw"], "sets": 1})
+                _record_start(sh, min(implied, current or implied), "finished", naive_now, user_id)
+            else:
+                pending.append(e)
+                if current is None or implied < current:
+                    _record_start(sh, implied, "activity", naive_now, user_id)
+        entries = pending
         if action == "log":
             session_rows = [r for r in rows if r["session"] == session]
             entries, skipped = workouts.split_repeats(entries, session_rows, aliases, user_text)
@@ -981,12 +1093,17 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
 
         sheet_rows, summary = workouts.build_rows(entries, aliases, ts, session, entry_id)
         if not sheet_rows:
-            if skipped or remapped or held:   # nothing new to write, but not a failure
+            if skipped or remapped or held or finished:   # nothing new to write, but not a failure
                 _invalidate(f"workout_values_{user_id}")
-                return {"action": action, "entries": [], "remapped": remapped, "skipped": skipped,
+                return {"action": action, "entries": finished, "remapped": remapped, "skipped": skipped,
                         "held": held}
             return None
         ws.append_rows(sheet_rows)
+        if any(e in entries for e in starting):
+            start = (workouts.session_starts(rows, records).get(session)
+                     or min((r["ts"] for r in rows if r["session"] == session), default=None)
+                     or workouts.pending_start(rows, records, naive_now) or naive_now)
+            _record_start(sh, start, "activity", naive_now, user_id, open_entry=entry_id)
 
         new_aliases = workouts.new_alias_rows(summary, aliases, now.strftime("%Y-%m-%d"))
         if new_aliases:
@@ -994,31 +1111,36 @@ def _apply_workout_directive(directive: dict, user_id: str = DEFAULT_USER, user_
             aws.append_rows(new_aliases)
             _invalidate(f"exercise_aliases_{user_id}")
         _invalidate(f"workout_values_{user_id}")
-        return {"action": action, "entries": summary, "remapped": remapped, "skipped": skipped,
+        return {"action": action, "entries": finished + summary, "remapped": remapped, "skipped": skipped,
                 "held": held}
     except Exception as e:
         log.error("_apply_workout_directive failed: %s", e)
         return None
 
 
-def _workout_burn_notice(uid: str, history: list) -> str:
+def _workout_burn_notice(uid: str, history: list, recalculate: bool = False) -> str:
     """Markdown calorie estimate for today's latest session, or "" when there's
-    no session today or it was already reported (a second "end workout")."""
+    no session today or it was already reported (a second "end workout").
+    `recalculate` is the reverse: an updated figure ONLY if already reported
+    (the start time was just corrected)."""
     rows, aliases = _workout_rows_and_aliases(uid)
     sess = workouts.latest_session_rows(rows, datetime.now(EASTERN).replace(tzinfo=None))
     if not sess:
         return ""
-    start = sess[0]["ts"]
+    first, reported = sess[0]["ts"], False
     for h in history:
         if h.get("role") in ("assistant", "model") and workouts.BURN_MARKER in " ".join(h.get("content", [])):
             try:
-                if datetime.strptime(h.get("timestamp", ""), "%Y-%m-%d %H:%M:%S") >= start:
-                    return ""
+                if datetime.strptime(h.get("timestamp", ""), "%Y-%m-%d %H:%M:%S") >= first:
+                    reported = True
             except ValueError:
                 continue
     weights = _cached(f"weight_history_{uid}", 3600, lambda: _read_weight_history(uid), empty_ttl=30)
     lb = weights[-1]["weight"] if weights else None
-    est = workouts.estimate_calories(sess, rows, aliases, lb)
+    if reported != recalculate:
+        return ""
+    start = workouts.session_starts(rows, _start_records(uid)).get(sess[0]["session"])
+    est = workouts.estimate_calories(sess, rows, aliases, lb, start=start)
     return "\n\n" + workouts.format_burn(est) if est else ""
 
 
@@ -1546,7 +1668,7 @@ def _make_chat_session(model_id: str, system_prompt: str, history: list):
         is_today = (msg_date == today_key)
         role = "model" if msg["role"] == "assistant" else "user" if msg["role"] == "reaction" else msg["role"]
 
-        texts = []
+        texts, burn_note = [], ""
         if msg["role"] == "reaction":
             emoji = (msg.get("content") or [""])[0].strip()
             if emoji and final_reaction.get(msg.get("target")) == i:
@@ -1557,6 +1679,11 @@ def _make_chat_session(model_id: str, system_prompt: str, history: list):
             for c in msg.get("content", []):
                 if isinstance(c, str) and c.strip():
                     txt = c
+                    if role == "model":
+                        txt, head = workouts.split_burn(txt)
+                        burn_note = head or burn_note
+                        if not txt:
+                            continue
                     if not is_today and role == "model":
                         txt = _strip_markdown_tables(txt)
                     texts.append(txt)
@@ -1574,6 +1701,9 @@ def _make_chat_session(model_id: str, system_prompt: str, history: list):
 
         parts = [genai.types.Part.from_text(text=t) for t in texts]
         genai_history.append(genai.types.Content(role=role, parts=parts))
+        if burn_note:
+            genai_history.append(genai.types.Content(role="user", parts=[genai.types.Part.from_text(
+                text=f"[App note: the app, not you, calculated and showed this: {burn_note}]")]))
 
         if not is_today and msg_date:
             seen_prior_day = True
@@ -1742,13 +1872,14 @@ async def workouts_today(user_id: str = Query(DEFAULT_USER)):
     now = datetime.now(EASTERN).replace(tzinfo=None)
     rows = workouts.parse_rows(values) if values else []
     day_sched = schedule.get(now.strftime("%A"), {"start": None, "end": None})
+    starts = workouts.session_starts(rows, _start_records(uid))
     markers = [{"pos_pct": _window_pct(day_sched, m["ts"]), "title": m["title"],
                 "time": m["ts"].strftime("%H:%M")}
-               for m in workouts.session_markers(rows, aliases, now)]
+               for m in workouts.session_markers(rows, aliases, now, starts=starts)]
     weights = _cached(f"weight_history_{uid}", 3600, lambda: _read_weight_history(uid), empty_ttl=30)
     lb = weights[-1]["weight"] if weights else None
-    return {"session": workouts.session_summary(rows, aliases, now), "markers": markers,
-            "burn": workouts.todays_burn(rows, aliases, now, lb)}
+    return {"session": workouts.session_summary(rows, aliases, now, starts=starts), "markers": markers,
+            "burn": workouts.todays_burn(rows, aliases, now, lb, starts=starts)}
 
 
 def _workout_rows_and_aliases(uid: str):
@@ -2000,6 +2131,7 @@ async def chat(
     # Workout mode: append the workout section + server-computed history
     # snapshot only when this turn looks workout-related.
     aliases = _cached(f"exercise_aliases_{uid}", 600, lambda: _read_exercise_aliases(uid))
+    _note_workout_start(text, uid)
     workout_turn = _is_workout_turn(text, history, aliases)
     if workout_turn:
         w_values = _cached(f"workout_values_{uid}", 600, lambda: _read_workout_values(uid))
@@ -2009,6 +2141,12 @@ async def chat(
             workouts.build_snapshot(w_rows, aliases, w_now),
             sorted(workouts.canonical_names(w_rows, aliases)),
         )
+        records = _start_records(uid)
+        sess = workouts.latest_session_rows(w_rows, w_now)
+        started = workouts.pending_start(w_rows, records, w_now) or (
+            sess and workouts.session_starts(w_rows, records).get(sess[0]["session"]))
+        if started:
+            system_prompt += f"\n#### Workout start on record today: {workouts.fmt_clock(started)}\n"
 
     if workouts.workout_over_signal(text):
         system_prompt += (
@@ -2063,12 +2201,14 @@ async def chat(
                         # Flush complete lines with normalization applied
                         while "\n" in _line_buf:
                             _line, _line_buf = _line_buf.split("\n", 1)
+                            if workouts.is_burn_line(_line):
+                                continue
                             _corrected = _normalize_response_headers(_line)
                             full_response += _corrected + "\n"
                             yield f"data: {json.dumps({'token': _corrected + chr(10)})}\n\n"
 
                 # Flush any remaining partial line
-                if _line_buf:
+                if _line_buf and not workouts.is_burn_line(_line_buf):
                     _corrected = _normalize_response_headers(_line_buf)
                     full_response += _corrected
                     yield f"data: {json.dumps({'token': _corrected})}\n\n"
@@ -2104,6 +2244,17 @@ async def chat(
         workout_result, workout_error = None, None
         if workout_directive and "error" in workout_directive:
             workout_error = workout_directive["error"]
+        elif workout_directive and workout_directive["action"] == "set_start":
+            new_start, reason = _set_workout_start(workout_directive, uid)
+            if new_start:
+                workout_result = {"action": "set_start", "entries": []}
+                notice = f"\n\n⏱️ **Workout start set to {workouts.fmt_clock(new_start)}.**"
+                if not workouts.workout_over_signal(text):
+                    notice += _workout_burn_notice(uid, history, recalculate=True)
+            else:
+                notice = f"\n\n⚠️ **Start time not changed** — {reason}."
+            full_response += notice
+            yield f"data: {json.dumps({'token': notice})}\n\n"
         elif workout_directive:
             workout_result = _apply_workout_directive(workout_directive, uid, text)
             if workout_result is None:

@@ -156,6 +156,130 @@ def new_entry_id(now: datetime) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Workout start times (Workout_Starts tab)
+# ---------------------------------------------------------------------------
+# A set's timestamp is when it was LOGGED, so it can't say when the workout
+# began.  The Workout_Starts tab is an append-only record of start times; the
+# newest record that fits a session wins, so a correction is just another row.
+
+_NOT_A_START_RE = re.compile(r"\?|\bstart\s*(?:time|timestamp)\b", re.I)
+_START_ANNOUNCE_RE = re.compile(
+    r"^\s*workout\b"
+    r"|\b(?:start(?:ing)?|beginning)\b.*\b(?:workout|walk|run|jog|bike|cardio|lifting|session|warm[\s-]?up)\b"
+    r"|\b(?:at\s+the\s+gym|gym\s+time)\b", re.I)
+_STARTING_RE = re.compile(r"\b(?:starting|start|started|beginning|about\s+to|heading\s+out)\b", re.I)
+_COMPLETED_RE = re.compile(r"\b(?:complete|completed|finished|finish|done|did)\b", re.I)
+
+
+def announces_start(text: str) -> bool:
+    """The message says a workout is beginning ("Workout leg day", "starting my walk")."""
+    t = str(text or "")
+    return bool(_START_ANNOUNCE_RE.search(t)) and not _NOT_A_START_RE.search(t) \
+        and not workout_over_signal(t)
+
+
+def says_starting(text: str) -> bool:
+    """"starting 20 min walk" (still to be done) as opposed to "completed 20 min walk"."""
+    t = str(text or "")
+    return bool(_STARTING_RE.search(t)) and not _COMPLETED_RE.search(t) and not _NOT_A_START_RE.search(t)
+
+
+def parse_starts(values: list[list]) -> list[dict]:
+    """Workout_Starts get_all_values() -> [{start, open_entry}] in sheet order."""
+    out = []
+    for r in values[1:]:
+        r = list(r) + [""] * (4 - len(r))
+        try:
+            start = datetime.strptime(str(r[0]).strip(), TS_FMT)
+        except ValueError:
+            continue
+        out.append({"start": start, "source": str(r[1]).strip(), "open_entry": str(r[3]).strip()})
+    return out
+
+
+def open_entry_id(records: list[dict]) -> str:
+    """Entry logged as "starting" and not yet reported finished, or ""."""
+    for rec in reversed(records):
+        if rec["source"] == "finished":
+            return ""
+        if rec["open_entry"]:
+            return rec["open_entry"]
+    return ""
+
+
+def session_starts(rows: list[dict], records: list[dict],
+                   gap_hours: float = SESSION_GAP_HOURS) -> dict[str, datetime]:
+    """{session id: recorded start} for every session that has one."""
+    by: dict[str, list[datetime]] = {}
+    for r in rows:
+        by.setdefault(_sid(r), []).append(r["ts"])
+    out, prev_end = {}, None
+    for sid, stamps in sorted(by.items(), key=lambda kv: min(kv[1])):
+        first, last = min(stamps), max(stamps)
+        for rec in records:
+            s = rec["start"]
+            if first - timedelta(hours=gap_hours) <= s <= last and (prev_end is None or s > prev_end):
+                out[sid] = s
+        prev_end = last
+    return out
+
+
+def pending_start(rows: list[dict], records: list[dict], now: datetime,
+                  max_age: timedelta = timedelta(hours=SESSION_GAP_HOURS)) -> Optional[datetime]:
+    """A recorded start that no logged set belongs to yet."""
+    last = max((r["ts"] for r in rows), default=None)
+    found = None
+    for rec in records:
+        s = rec["start"]
+        if now - max_age <= s <= now and (last is None or s > last):
+            found = s
+    return found
+
+
+def fmt_clock(ts: datetime) -> str:
+    return ts.strftime("%I:%M %p").lstrip("0")
+
+
+def resolve_start_time(time_text: str, minutes_ago, now: datetime) -> Optional[datetime]:
+    """A "set_start" directive -> today's datetime, or None if unusable or in the future."""
+    mins = _num(minutes_ago)
+    if mins is not None:
+        return (now - timedelta(minutes=mins)).replace(microsecond=0)
+    try:
+        t = datetime.strptime(str(time_text or "").strip(), "%H:%M").time()
+    except ValueError:
+        return None
+    start = datetime.combine(now.date(), t)
+    return start if start <= now else None
+
+
+# ---------------------------------------------------------------------------
+# Model-written calorie blocks
+# ---------------------------------------------------------------------------
+# Only the app calculates calories burned.  The coach has copied the app's block
+# out of chat history with invented numbers, so these lines are removed from
+# anything the model writes.
+
+_BURN_HEAD_RE = re.compile(r"^\W*workout\s+burn\b[^0-9\n]{0,12}\d", re.I)
+_BURN_TAIL_RE = re.compile(r"^\W*(?:by\s+lift\s*:|based\s+on\s+(?:your|an\s+assumed)\s+[\d.]+\s*lb)", re.I)
+
+
+def is_burn_line(line: str) -> bool:
+    return bool(_BURN_HEAD_RE.match(line) or _BURN_TAIL_RE.match(line))
+
+
+def split_burn(text: str) -> tuple[str, str]:
+    """(text without any calorie block, the headline of the last block or "")."""
+    kept, head = [], ""
+    for line in str(text or "").split("\n"):
+        if _BURN_HEAD_RE.match(line):
+            head = line.replace("*", "").replace("🔥", "").strip()
+        if not is_burn_line(line):
+            kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip(), head
+
+
+# ---------------------------------------------------------------------------
 # Row parsing
 # ---------------------------------------------------------------------------
 
@@ -418,7 +542,8 @@ def _delta(top: dict, last: Optional[dict], kind: str) -> dict:
 
 
 def session_summary(rows: list[dict], aliases: dict[str, str], now: datetime,
-                    live_minutes: int = LIVE_SESSION_MINUTES) -> Optional[dict]:
+                    live_minutes: int = LIVE_SESSION_MINUTES,
+                    starts: Optional[dict] = None) -> Optional[dict]:
     """The latest session whose last set is today, shaped for the Log screen.
 
     Returns None when nothing was logged today.  `live` is true while the last
@@ -458,7 +583,7 @@ def session_summary(rows: list[dict], aliases: dict[str, str], now: datetime,
             "n_sets": sum(r["sets"] for r in cur),
         })
 
-    start, end = sess[0]["ts"], max(r["ts"] for r in sess)
+    start, end = (starts or {}).get(sid) or sess[0]["ts"], max(r["ts"] for r in sess)
     live = (now - end) <= timedelta(minutes=live_minutes)
     elapsed = (now if live else end) - start
     return {
@@ -473,7 +598,8 @@ def session_summary(rows: list[dict], aliases: dict[str, str], now: datetime,
     }
 
 
-def session_markers(rows: list[dict], aliases: dict[str, str], now: datetime) -> list[dict]:
+def session_markers(rows: list[dict], aliases: dict[str, str], now: datetime,
+                    starts: Optional[dict] = None) -> list[dict]:
     """One timeline marker per session that has a set today: {start, title}."""
     todays = {_sid(r) for r in rows if r["ts"].date() == now.date()}
     out = []
@@ -484,7 +610,7 @@ def session_markers(rows: list[dict], aliases: dict[str, str], now: datetime) ->
             n = resolve_exercise(r, aliases)
             if n and n not in names:
                 names.append(n)
-        out.append({"ts": sess[0]["ts"], "title": "Training: " + ", ".join(names)})
+        out.append({"ts": (starts or {}).get(sid) or sess[0]["ts"], "title": "Training: " + ", ".join(names)})
     return sorted(out, key=lambda m: m["ts"])
 
 
@@ -694,7 +820,8 @@ def _rest_seconds(met: float) -> int:
 
 
 def estimate_calories(session_rows: list[dict], all_rows: list[dict], aliases: dict[str, str],
-                      bodyweight_lb: Optional[float] = None) -> Optional[dict]:
+                      bodyweight_lb: Optional[float] = None,
+                      start: Optional[datetime] = None) -> Optional[dict]:
     """Active kcal for one session from exercise type, load, reps and duration.
 
     Intensity per set comes from the lifter's own history: weight is compared to
@@ -734,7 +861,9 @@ def estimate_calories(session_rows: list[dict], all_rows: list[dict], aliases: d
 
     # A set's timestamp is when it was LOGGED (after doing it), so the first
     # entry's own time is added to the span between first and last log.
-    wall = (sess[-1]["ts"] - sess[0]["ts"]).total_seconds() + first_alloc
+    # A recorded start replaces that guess.
+    wall = ((sess[-1]["ts"] - start).total_seconds() if start
+            else (sess[-1]["ts"] - sess[0]["ts"]).total_seconds() + first_alloc)
     duration = max(wall, slot_total)
     idle = duration - slot_total
     net += idle * (MET_IDLE - 1)
@@ -758,14 +887,16 @@ def estimate_calories(session_rows: list[dict], all_rows: list[dict], aliases: d
 
 
 def todays_burn(rows: list[dict], aliases: dict[str, str], now: datetime,
-                bodyweight_lb: Optional[float] = None) -> Optional[dict]:
+                bodyweight_lb: Optional[float] = None,
+               starts: Optional[dict] = None) -> Optional[dict]:
     """Active kcal summed over every session with a set today (home-screen deficit tile)."""
     todays = {_sid(r) for r in rows if r["ts"].date() == now.date()}
     if not todays:
         return None
     total = 0
     for sid in todays:
-        est = estimate_calories([r for r in rows if _sid(r) == sid], rows, aliases, bodyweight_lb)
+        est = estimate_calories([r for r in rows if _sid(r) == sid], rows, aliases, bodyweight_lb,
+                                start=(starts or {}).get(sid))
         if est:
             total += est["kcal"]
     return {"kcal": total, "sessions": len(todays)}
@@ -880,6 +1011,12 @@ _FOOD_RE = re.compile(
 )
 
 
+_TIME_EDIT_RE = re.compile(
+    r"\bstart\s*(?:time|timestamp)\b|\b(?:workout|session|gym|walk)\s+(?:actually\s+)?(?:started|began)\b"
+    r"|\bstarted\s+(?:my\s+|the\s+)?(?:workout|session|walk)\b|\bstarting\b.*\bwalk\b"
+    r"|\bi\s+(?:actually\s+)?started\b.*\d|\b\d+\s*min(?:ute)?s?\b.*\bwalk\b|\bwalk\s+(?:complete|completed|done|finished)\b", re.I)
+
+
 def _mentions_alias(text: str, known_keys) -> bool:
     low = " " + re.sub(r"\s+", " ", re.sub(r"[^a-z\s-]", " ", str(text or "").lower())) + " "
     return any(k and f" {k} " in low for k in known_keys or ())
@@ -888,7 +1025,7 @@ def _mentions_alias(text: str, known_keys) -> bool:
 def strong_workout_signal(text: str, known_keys: set[str] | None = None) -> bool:
     t = str(text or "")
     return bool(_STRONG_WORKOUT_RE.search(t) or _COMMON_EXERCISE_RE.search(t)
-                or _mentions_alias(t, known_keys))
+                or _TIME_EDIT_RE.search(t) or _mentions_alias(t, known_keys))
 
 
 def food_or_done_signal(text: str) -> bool:
@@ -932,7 +1069,7 @@ def is_workout_turn(text: str, known_keys: set[str] | None, prev_coach_mode: str
 # ---------------------------------------------------------------------------
 
 _FENCED_OBJ_RE = re.compile(r"```[a-zA-Z]*\s*(\{[\s\S]*?\})\s*```")
-_VALID_ACTIONS = {"log", "replace_last", "delete_last", "remap"}
+_VALID_ACTIONS = {"log", "replace_last", "delete_last", "remap", "set_start"}
 
 
 def parse_workout_directive(raw: str) -> Optional[dict]:
@@ -956,6 +1093,9 @@ def parse_workout_directive(raw: str) -> Optional[dict]:
         action = str(obj.get("workout_action", "")).strip().lower()
         if action not in _VALID_ACTIONS:
             return {"error": f"unknown workout action '{action}'"}
+        if action == "set_start":
+            return {"action": action, "entries": [], "time": obj.get("time"),
+                    "minutes_ago": obj.get("minutes_ago")}
         entries = []
         for e in obj.get("entries") or []:
             if not isinstance(e, dict):
@@ -982,6 +1122,7 @@ def parse_workout_directive(raw: str) -> Optional[dict]:
                 "sets": exp,
                 "remap": bool(e.get("remap")) and bool(exercise),
                 "keep": bool(e.get("keep_exercise")),
+                "starting": bool(e.get("starting")),
             })
         if action != "delete_last" and not entries:
             return {"error": "no valid sets were found"}
@@ -1270,7 +1411,19 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
     • keep → log under the existing exercise with "keep_exercise": true on the entry (an assisted set with no
       assistance gets "weight": 0).
   Going DOWN a stage (a weighted lift with reps only, more assistance) is not a new exercise — the normal rules apply.
-- Real-time only: everything is logged as happening now.
+- Sets are logged as happening now. Only the workout START TIME can be changed (see Times).
+
+#### Times (the app manages them)
+- The app records when the workout started from the user's messages, and moves it earlier by itself when a finished
+  walk shows it began before that. Never comment on this and never tell the user when to send a message.
+- "Starting 20 min walk" (about to do it) → log it now and add "starting": true to the entry.
+  "Just completed 20 min walk", or a walk with no wording either way → a normal log, no "starting".
+- When they later report finishing a walk that was logged as starting, send a normal log with the final time; the
+  server updates that walk and does not add a second one.
+- The user corrects the start ("I started at 6:35", "update the start to 30 min ago") → emit ONLY
+  {{"workout_action": "set_start", "time": "06:35"}} (24-hour) or {{"workout_action": "set_start", "minutes_ago": 30}}
+  in the same fenced json form. The app confirms the new time itself. NEVER say a time was changed without this block.
+- Never write a calorie-burn summary, "Workout burn", "By lift" or "Based on your … weigh-in" lines. Only the app does.
 
 #### Exercise names
 - Canonical names are Title Case, singular: "Lat Pulldown", "Push-up", "Dead Hang", "Incline Dumbbell Press".
@@ -1326,7 +1479,7 @@ If the user says the workout is over ("done with my workout", "leaving the gym")
 ```json
 {{"workout_action": "log", "entries": [{{"exercise": "Lat Pulldown", "raw": "lat pulldowns", "sets": [{{"weight": 100, "reps": 8, "count": 3}}]}}]}}
 ```
-- workout_action: "log" | "replace_last" | "delete_last" | "remap".
+- workout_action: "log" | "replace_last" | "delete_last" | "remap" | "set_start".
 - Optional per-entry "remap": true — ONLY for a permanent remap the user explicitly asked for (see Exercise names).
 - Optional per-entry "keep_exercise": true — ONLY after the user chose "keep" for a stage change (see STAGE CHANGES).
 - One entry per exercise in the message. "raw" = the user's exercise phrase without the numbers.

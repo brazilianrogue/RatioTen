@@ -138,6 +138,7 @@ WS_PLAN_EFFECTIVENESS = "Plan_Effectiveness_Logs"
 WS_PLANNED_MEAL = "Planned_Meal"
 WS_WORKOUT_LOGS = "Workout_Logs"
 WS_EXERCISE_ALIASES = "Exercise_Aliases"
+WS_WORKOUT_STARTS = "Workout_Starts"
 
 # ---------------------------------------------------------------------------
 # Workout tracking
@@ -145,6 +146,7 @@ WS_EXERCISE_ALIASES = "Exercise_Aliases"
 WORKOUT_HEADERS = ["Timestamp", "Session ID", "Entry ID", "Exercise", "Raw Input",
                    "Weight (lb)", "Reps", "Duration (s)", "Sets"]
 ALIAS_HEADERS = ["Alias", "Exercise", "Added"]
+START_HEADERS = ["Start", "Source", "Logged At", "Open Entry ID"]
 SESSION_GAP_HOURS = 3          # a gap longer than this between sets starts a new session
 WORKING_WEIGHT_SESSIONS = 3    # working weight = avg top set over this many recent sessions
 LIVE_SESSION_MINUTES = 45      # UI: a session with no set for this long shows as finished (collapsed)
