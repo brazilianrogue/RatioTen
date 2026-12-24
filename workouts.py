@@ -675,6 +675,34 @@ def _ex_common(name: str, ex_rows: list[dict], n_sessions: int = WORKING_WEIGHT_
             "big": _big_number(kind, assisted, working, best["top"])}
 
 
+# Muscle group / movement words for the Train tab search, matched against the
+# exercise name so a newly logged exercise is covered without any setup.
+_SEARCH_TAGS = [(re.compile(pattern), tags) for pattern, tags in (
+    (r"^(?!.*\b(?:leg|overhead|shoulder|military|arnold|pallof)\b).*\bpress\b", "chest bench push"),
+    (r"^(?!.*\brear\b).*\b(?:fly|flye|flys|pec)\b", "chest"),
+    (r"\bpush[\s-]?ups?\b|\bdips?\b", "chest push tricep arms pushup"),
+    (r"\b(?:overhead|shoulder|military|arnold)\b", "shoulder delts push"),
+    (r"\b(?:lat|lateral|front)\s+raise|y[\s-]raise|\bdelts?\b", "shoulder delts"),
+    (r"\b(?:pulldown|pull[\s-]?up|chin[\s-]?up|row|rear delt)|\bback extension|\bdeadlift", "back pull"),
+    (r"^(?!.*\bleg\b).*\bcurls?\b", "bicep arms pull"),
+    (r"\btricep|\bskull|\bpush\s?down", "tricep arms push"),
+    (r"\bleg (?:press|curl|extension)|\bsquat|\blunge|\bdeadlift|\bhip thrust|\bcalf", "legs"),
+    (r"\bleg curl|\bromanian|\brdl", "hamstring"),
+    (r"\bleg extension|\bleg press|\bsquat", "quads"),
+    (r"\bhip thrust|\bromanian|\bglute", "glutes"),
+    (r"\bab\b|\bcrunch|\bplank|(?:leg|knee) raise|\bpallof|\bwoodchop|\btorso|\bdead bug|\boblique|\bsit[\s-]?up|\bmed ball",
+     "core abs"),
+    (r"\bwalk|\btreadmill|\brun\b|\bbike|\belliptical|\bstair", "cardio"),
+)]
+
+
+def search_text(name: str, alias_keys: list[str]) -> str:
+    """The words a Train tab search can match: name, aliases, muscle groups."""
+    low = name.lower()
+    words = " ".join([low, *alias_keys, *(tags for rx, tags in _SEARCH_TAGS if rx.search(low))])
+    return " ".join(dict.fromkeys(re.findall(r"[a-z0-9]+", words)))
+
+
 def _week_start(now: datetime) -> datetime:
     return (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
 
@@ -701,6 +729,7 @@ def train_summary(rows: list[dict], aliases: dict[str, str], now: datetime) -> d
         sessions, latest = c["sessions"], c["sessions"][-1]
         exercises.append({
             "name": name, "kind": c["kind"], "assisted": c["assisted"], "big": c["big"],
+            "search": search_text(name, sorted(k for k, v in aliases.items() if v == name)),
             "spark": [s["value"] for s in sessions][-SPARK_SESSIONS:],
             "pr": _top_label(c["best"]["top"]), "pr_date": c["best"]["date"],
             "last": _top_label(latest["top"]), "last_date": latest["date"],

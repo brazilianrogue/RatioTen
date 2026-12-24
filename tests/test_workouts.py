@@ -868,3 +868,18 @@ def test_directive_carries_keep_flag():
     d = w.parse_workout_directive('```json\n{"workout_action": "log", "entries": [{"exercise": "Assisted Dip", '
                                   '"raw": "assisted dip", "keep_exercise": true, "sets": [{"reps": 10}]}]}\n```')
     assert d["entries"][0]["keep"] is True
+
+
+@pytest.mark.parametrize("query,name", [
+    (q, n) for q in ("press", "bench", "chest")
+    for n in ("Supine Press", "Smith Machine Bench Press", "Bench Press")])
+def test_search_text_covers_chest_presses(query, name):
+    assert query in w.search_text(name, []).split()
+
+
+def test_search_text_groups():
+    words = lambda name, *aliases: w.search_text(name, list(aliases)).split()
+    assert "chest" not in words("Leg Press") and "chest" not in words("Overhead Shoulder Press")
+    assert "chest" not in words("Rear Delt Fly")
+    assert "bicep" in words("Hammer Curl") and "bicep" not in words("Leg Curl")
+    assert "rdls" in words("Romanian Deadlift", "rdls")

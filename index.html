@@ -182,6 +182,9 @@ body[data-mode="bulk"] {
 .days b.on { background: color-mix(in srgb, var(--accent) 70%, transparent); border-color: transparent; }
 .days b.today { border-color: var(--accent); }
 #train-list { display: flex; flex-direction: column; gap: 8px; }
+/* 16px keeps iOS from zooming the page on focus */
+#train-search { width: 100%; margin-bottom: 8px; background: var(--card2); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 13px; font-family: var(--font); font-size: 16px; color: var(--text); }
+#train-search:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
 .ex-card {
   display: grid; grid-template-columns: minmax(0, 1fr) 76px; gap: 4px 12px; align-items: center; width: 100%;
   background: var(--card2); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 13px;
@@ -2029,7 +2032,7 @@ async function submitChat() {
 }
 
 // ── Train tab + exercise detail sheet ───────────────────────────────────────
-const TRAIN = { data: null };
+const TRAIN = { data: null, q: '' };
 const EX = { name: null, data: null };
 
 function fmtDay(iso, today, cap) {
@@ -2092,7 +2095,32 @@ function renderTrain() {
     body.innerHTML = weekCard + `<div class="train-empty">No workouts yet.<br>Log a set in the Coach chat, like <code>lat pulldowns 100 x 8 x 3</code>.</div>`;
     return;
   }
-  const cards = d.exercises.map(ex => {
+  const typing = document.activeElement && document.activeElement.id === 'train-search';
+  body.innerHTML = weekCard
+    + `<div class="section-hdr"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11"/></svg>Exercises · last trained</div>`
+    + `<input type="search" id="train-search" placeholder="Search: bench, chest, legs…" aria-label="Search exercises" autocomplete="off" enterkeyhint="search" value="${esc(TRAIN.q)}">`
+    + `<div id="train-list"></div>`;
+  renderTrainList();
+  if (typing) {   // a background reload must not drop the keyboard
+    const input = document.getElementById('train-search');
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+}
+
+// Loose search: every typed word must start some word of the name, its aliases
+// or its muscle groups.  A plural "s" is ignored ("rows", "legs").
+function matchesSearch(ex, query) {
+  const words = (ex.search || ex.name.toLowerCase()).split(' ');
+  return (query.toLowerCase().match(/[a-z0-9]+/g) || []).every(q => {
+    const stem = q.length > 2 ? q.replace(/s$/, '') : q;
+    return words.some(w => w.startsWith(stem));
+  });
+}
+
+function renderTrainList() {
+  const d = TRAIN.data, list = document.getElementById('train-list');
+  const cards = d.exercises.filter(ex => matchesSearch(ex, TRAIN.q)).map(ex => {
     const tag = ex.assisted ? '<em>assist</em>' : ex.kind === 'timed' ? '<em>timed</em>' : ex.kind === 'bodyweight' ? '<em>bodyweight</em>' : '';
     return `<button type="button" class="ex-card" data-name="${esc(ex.name)}">
       <div><div class="ex-n"><span>${esc(ex.name)}</span>${tag}</div>
@@ -2102,10 +2130,14 @@ function renderTrain() {
         <span>Last <b>${esc(ex.last)}</b> · ${esc(fmtDay(ex.last_date, d.today))}</span></div>
     </button>`;
   }).join('');
-  body.innerHTML = weekCard
-    + `<div class="section-hdr"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 6.5v11M17.5 6.5v11M3.5 9v6M20.5 9v6M6.5 12h11"/></svg>Exercises · last trained</div>`
-    + `<div id="train-list">${cards}</div>`;
+  list.innerHTML = cards || '<div class="train-empty">No exercises match.</div>';
 }
+
+document.getElementById('train-body').addEventListener('input', e => {
+  if (e.target.id !== 'train-search') return;
+  TRAIN.q = e.target.value;
+  renderTrainList();
+});
 
 document.getElementById('train-body').addEventListener('click', e => {
   const card = e.target.closest('.ex-card[data-name]');
