@@ -126,7 +126,8 @@ def calculate_logging_streak(
     never breaks the streak while still in progress.  A scheduled fasting day is
     passed over unless it qualifies.
 
-    Returns ``{"days", "today_done", "rest_day", "needed"}``.
+    Returns ``{"days", "today_done", "rest_day", "needed", "week", "today_idx"}``;
+    *week* is Monday–Sunday of the current week, each "done", "rest" or "".
     """
     def day_info(day):
         sched = schedule.get(day.strftime("%A"), {"start": None, "end": None})
@@ -149,7 +150,14 @@ def calculate_logging_streak(
             break
         day -= timedelta(days=1)
 
-    return {"days": days, "today_done": today_done, "rest_day": rest_day, "needed": needed}
+    monday = today - timedelta(days=today.weekday())
+    week = []
+    for i in range(7):
+        done, rest, _ = day_info(monday + timedelta(days=i))
+        week.append("done" if done else "rest" if rest else "")
+
+    return {"days": days, "today_done": today_done, "rest_day": rest_day, "needed": needed,
+            "week": week, "today_idx": today.weekday()}
 
 
 def calculate_plan_effectiveness(

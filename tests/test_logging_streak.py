@@ -18,7 +18,14 @@ def streak(cals, schedule=SCHED):
 
 def test_today_in_progress_does_not_break_the_streak():
     s = streak({ago(1): 1500, ago(2): 1200, TODAY: 300})
-    assert s == {"days": 2, "today_done": False, "rest_day": False, "needed": 900}
+    assert (s["days"], s["today_done"], s["needed"]) == (2, False, 900)
+
+
+def test_week_runs_monday_to_sunday():
+    sched = {**SCHED, "Friday": {"start": None, "end": None}}
+    s = streak({ago(6): 1500, ago(1): 1500}, sched)   # TODAY is a Sunday
+    assert s["week"] == ["done", "", "", "", "rest", "done", ""]
+    assert s["today_idx"] == 6
 
 
 def test_today_counts_once_it_reaches_80_percent():
