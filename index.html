@@ -850,7 +850,7 @@ canvas.chart { width:100% !important; margin-bottom:16px; }
         <div class="card-delta" id="m-prot-delta"></div>
       </div>
       <div class="card">
-        <div class="card-label" id="m-dens-label">Streak</div>
+        <div class="card-label" id="m-dens-label">Density</div>
         <div class="card-value" id="m-dens">—</div>
         <div class="card-delta" id="m-dens-delta"></div>
       </div>
@@ -1448,19 +1448,10 @@ async function loadDashboard() {
         densDelta.className   = 'card-delta delta-ok';
       }
     } else {
-      const streak = dash.streak || { days: 0, today_done: false, rest_day: false, needed: 0 };
-      densLabel.textContent = 'Streak';
-      densVal.textContent   = `${streak.days} ${streak.days === 1 ? 'day' : 'days'}`;
-      if (streak.today_done) {
-        densDelta.textContent = 'Today ✓';
-        densDelta.className   = 'card-delta delta-ok';
-      } else if (streak.rest_day) {
-        densDelta.textContent = 'Rest day';
-        densDelta.className   = 'card-delta delta-green';
-      } else {
-        densDelta.textContent = `${fmt(streak.needed)} cal to go`;
-        densDelta.className   = 'card-delta delta-green';
-      }
+      densLabel.textContent = 'Density';
+      densVal.textContent   = dash.density;
+      densDelta.textContent = '';
+      densDelta.className   = 'card-delta';
     }
 
     const calsLeft = goals.calories - cals;
