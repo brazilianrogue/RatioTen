@@ -877,7 +877,7 @@ canvas.chart { width:100% !important; margin-bottom:16px; }
         <div class="card-delta" id="m-prot-delta"></div>
       </div>
       <div class="card">
-        <div class="card-label" id="m-dens-label">Density</div>
+        <div class="card-label" id="m-dens-label">Streak</div>
         <div class="card-value" id="m-dens">—</div>
         <div class="card-delta" id="m-dens-delta"></div>
       </div>
@@ -1031,7 +1031,7 @@ canvas.chart { width:100% !important; margin-bottom:16px; }
       <h4>1. Daily Adherence <span style="font-weight:400;color:var(--muted)">(Up to 5.0 Points)</span></h4>
       <p>The first half of your score measures your day-to-day consistency over the last 14 days. We break each day down into a <strong>10-Point System</strong>, then average across the 14 days:</p>
       <ul>
-        <li><strong>Calories (4 Points):</strong> Full points for staying under your Calorie Lid (target + 100).</li>
+        <li><strong>Calories (4 Points):</strong> Full points for staying under your Calorie Lid (target + 100). A day with less than 80% of your calorie target logged earns none, the same as blowing the lid, so it always pays to log. Scheduled Fasting/Skip days are exempt.</li>
         <li><strong>Protein (4 Points):</strong> Full points for hitting your <strong>Dynamic Protein Floor</strong>. Required protein scales with your eating window — a 6+ hour window asks for 100% of your goal; an OMAD (1 hour) window scales down to 30%.</li>
         <li><strong>Fasting Timing (2 Points):</strong> Full points if all logged items fall within your scheduled eating window (with a generous 1-hour buffer). A full Fasting/Skip day at 0 calories also yields full points.</li>
       </ul>
@@ -1397,6 +1397,12 @@ function updateSwitchProfileLabel() {
   btn.textContent = current === 'ed' ? "Switch to Ali's Profile" : "Switch to Ed's Profile";
 }
 
+// Over the lid is amber; only a blowout (more than 75% over the goal) is red.
+const BLOWOUT_FRACTION = 0.75;
+function overageClass(cals, goal) {
+  return cals > goal * (1 + BLOWOUT_FRACTION) ? 'delta-red' : 'delta-amber';
+}
+
 // ── Dashboard ──────────────────────────────────────────────────────────────
 async function loadDashboard() {
   try {
@@ -1479,10 +1485,19 @@ async function loadDashboard() {
         densDelta.className   = 'card-delta delta-ok';
       }
     } else {
-      densLabel.textContent = 'Density';
-      densVal.textContent   = dash.density;
-      densDelta.textContent = '';
-      densDelta.className   = 'card-delta';
+      const streak = dash.streak || { days: 0, today_done: false, rest_day: false, needed: 0 };
+      densLabel.textContent = 'Streak';
+      densVal.textContent   = `${streak.days} ${streak.days === 1 ? 'day' : 'days'}`;
+      if (streak.today_done) {
+        densDelta.textContent = 'Today ✓';
+        densDelta.className   = 'card-delta delta-ok';
+      } else if (streak.rest_day) {
+        densDelta.textContent = 'Rest day';
+        densDelta.className   = 'card-delta delta-green';
+      } else {
+        densDelta.textContent = `${fmt(streak.needed)} cal to go`;
+        densDelta.className   = 'card-delta delta-green';
+      }
     }
 
     const calsLeft = goals.calories - cals;
@@ -1493,7 +1508,7 @@ async function loadDashboard() {
       calsEl.className    = 'card-delta ' + (calsLeft <= 0 ? 'delta-ok' : 'delta-green');
     } else {
       calsEl.textContent  = calsLeft >= 0 ? `${fmt(calsLeft)} left` : `${fmt(-calsLeft)} over`;
-      calsEl.className    = 'card-delta ' + (calsLeft >= 0 ? 'delta-green' : 'delta-red');
+      calsEl.className    = 'card-delta ' + (calsLeft >= 0 ? 'delta-green' : overageClass(cals, goals.calories));
     }
 
     const protLeft = goals.protein - prot;
@@ -2811,7 +2826,7 @@ function renderDeficitCard() {
   val.textContent = fmt(Math.abs(d.deficit));
   dl.textContent  = `≈${(Math.abs(d.deficit) / KCAL_PER_LB).toFixed(2)} lb`;
   const good = bulk ? !isDeficit : isDeficit;
-  dl.className = 'card-delta ' + (good ? 'delta-ok' : bulk ? 'delta-amber' : 'delta-red');
+  dl.className = 'card-delta ' + (good ? 'delta-ok' : bulk ? 'delta-amber' : overageClass(d.eaten, state.dash.goals.calories));
 }
 
 function openDeficitSheet() {

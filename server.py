@@ -52,6 +52,7 @@ from constants import (
     ALIAS_HEADERS,
 )
 from scoring import (
+    calculate_logging_streak,
     calculate_plan_effectiveness,
     compute_dynamic_protein_floor,
     compute_eating_hours,
@@ -350,6 +351,22 @@ def _read_today_logs(user_id: str = DEFAULT_USER) -> list:
         return result
     except Exception:
         return []
+
+
+def _read_daily_calories(user_id: str = DEFAULT_USER) -> dict:
+    """{date: calories logged} over the whole food log, for the logging streak."""
+    try:
+        values = _get_sh(user_id).sheet1.get_all_values()
+    except Exception:
+        return {}
+    totals: dict = {}
+    for row in values[1:]:
+        try:
+            day = datetime.strptime(str(row[0]), "%Y-%m-%d %H:%M:%S").date()
+            totals[day] = totals.get(day, 0) + int(float(row[2] or 0))
+        except Exception:
+            continue
+    return totals
 
 
 def _read_trailing_7_days(user_id: str = DEFAULT_USER) -> list[dict]:
@@ -1800,7 +1817,15 @@ async def dashboard(user_id: str = Query(DEFAULT_USER)):
 
     fasting_status, target_ts = get_fasting_status(schedule)
 
+    # Past days are cached per date; today's total comes from the fresher logs.
+    today = datetime.now(EASTERN).date()
+    daily_cals = dict(_cached(f"daily_cals_{uid}_{today}", 600,
+                              lambda: _read_daily_calories(uid), empty_ttl=30))
+    daily_cals[today] = cals
+    streak = calculate_logging_streak(daily_cals, schedule, goals["calories"], today)
+
     return {
+        "streak":         streak,
         "cals":           cals,
         "protein":        protein,
         "density":        density,

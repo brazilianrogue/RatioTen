@@ -15,6 +15,7 @@ and easy to tune.  Errors are emitted through Python's logging module
 from __future__ import annotations
 
 import logging
+import math
 import time
 import traceback
 from datetime import datetime, timedelta
@@ -41,6 +42,7 @@ from constants import (
     CALORIE_TARGET_BUFFER,
     DEFAULT_MODE,
     EASTERN,
+    LOGGING_MIN_FRACTION,
     MIN_DAYS_FOR_SCORE,
     MIN_WEIGH_INS_FOR_SCORE,
     MODE_BULK,
@@ -110,6 +112,44 @@ def compute_dynamic_protein_floor(eating_hours: float, target_protein: float) ->
         / (PROTEIN_FLOOR_FULL_HOURS - PROTEIN_FLOOR_MIN_HOURS)
     ) * (1.0 - PROTEIN_FLOOR_MIN_FRACTION)
     return target_protein * fraction
+
+
+def calculate_logging_streak(
+    daily_cals: dict,
+    schedule: dict,
+    calorie_target: float,
+    today: "datetime.date",
+) -> dict:
+    """Consecutive days with at least LOGGING_MIN_FRACTION of the calorie target logged.
+
+    *daily_cals* maps date → calories logged.  Today counts once it qualifies and
+    never breaks the streak while still in progress.  A scheduled fasting day is
+    passed over unless it qualifies.
+
+    Returns ``{"days", "today_done", "rest_day", "needed"}``.
+    """
+    def day_info(day):
+        sched = schedule.get(day.strftime("%A"), {"start": None, "end": None})
+        override = sched.get("calorie_override")
+        target = float(override) if override is not None else float(calorie_target)
+        minimum = math.ceil(round(target * LOGGING_MIN_FRACTION, 6))
+        cals = daily_cals.get(day, 0)
+        rest = compute_eating_hours(sched) == 0.0
+        return cals > 0 and cals >= minimum, rest, max(0, minimum - int(cals))
+
+    today_done, rest_day, needed = day_info(today)
+    days = 1 if today_done else 0
+    day = today - timedelta(days=1)
+    first = min(daily_cals, default=today)
+    while day >= first:
+        done, rest, _ = day_info(day)
+        if done:
+            days += 1
+        elif not rest:
+            break
+        day -= timedelta(days=1)
+
+    return {"days": days, "today_done": today_done, "rest_day": rest_day, "needed": needed}
 
 
 def calculate_plan_effectiveness(
@@ -270,7 +310,11 @@ def calculate_plan_effectiveness(
                 sum_prot += nums["prot"]
 
                 # Calorie points (4 pts) — mode-dependent
-                if is_bulk:
+                if eating_hours > 0 and nums["cals"] < day_target_cals * LOGGING_MIN_FRACTION:
+                    # Under-logged (or blank) day: costs as much as blowing the lid.
+                    # Scheduled fasting days are exempt.
+                    cal_pts = 0.0
+                elif is_bulk:
                     # Bulk: reward hitting a surplus range (target-100 to target+300)
                     cal_floor = day_target_cals - BULK_CAL_FLOOR_BUFFER
                     cal_ceiling = day_target_cals + BULK_CAL_SURPLUS_MAX

@@ -49,6 +49,8 @@ PROTEIN_PARTIAL_POINTS = 2.0        # Points for reaching 80 % of the protein fl
 TIMING_FULL_POINTS = 2.0            # Points for all meals within the eating window
 TIMING_BUFFER_HOURS = 1             # Grace-period (hours) around eating-window edges
 ADHERENCE_MAX_POINTS = 5.0          # Maximum points from the adherence component
+LOGGING_MIN_FRACTION = 0.80         # Below this share of the calorie target a day counts
+                                    # as under-logged: no calorie points, no streak credit
 
 # ---------------------------------------------------------------------------
 # Scoring: Daily Adherence Points — BULK MODE (per day, out of 10)
